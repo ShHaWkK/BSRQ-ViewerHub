@@ -21,7 +21,6 @@ const limiterLogin = rateLimit({ windowMs: 15 * 60 * 1000, max: 10 });
 
 const events = new Map(); // état en mémoire
 const clients = new Map(); // SSE clients par évènement
-const magicAliases = new Map(); // id court -> { token, aud, redirect, exp, used }
 
 // --- Auth helpers ---
 const AUTH_SECRET = process.env.AUTH_SECRET || 'dev-secret';
@@ -151,34 +150,53 @@ app.get('/auth/magic', (req, res) => {
 });
 
 // Generator route: returns a short alias URL by default
-app.post('/auth/magic', requireAuth('admin'), (req, res) => {
-  const { redirect, ttlSec, aud } = req.body || {};
-  const audience = 'admin';
-  if (!isSafeRedirect(redirect)) return res.status(400).json({ error: 'redirect invalide' });
-  const ttl = Math.max(60, parseInt(ttlSec || 60 * 60 * 24 * 60));
-  const token = createToken({ aud: audience }, ttl);
-  const id = genId();
-  const exp = Date.now() + ttl * 1000;
-  magicAliases.set(id, { token, aud: audience, redirect, exp, used: false });
-  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http');
-  const host = req.get('host') || (process.env.FRONTEND_PUBLIC_URL ? new URL(process.env.FRONTEND_PUBLIC_URL).host : 'localhost');
-  const base = `${proto}://${host}`.replace(/\/+$/, '');
-  const url = `${base}/m/${id}`;
-  res.json({ url });
+app.post('/auth/magic', requireAuth('admin'), async (req, res) => {
+  try {
+    const { redirect, ttlSec, aud } = req.body || {};
+    const audience = (aud === 'client') ? 'client' : 'admin';
+    if (!isSafeRedirect(redirect)) return res.status(400).json({ error: 'redirect invalide' });
+    const ttl = Math.max(60, parseInt(ttlSec || 60 * 60 * 24 * 60));
+    const token = createToken({ aud: audience }, ttl);
+    const id = genId();
+    const exp = Date.now() + ttl * 1000;
+    await pool.query(
+      'INSERT INTO magic_links (id, token, aud, redirect, exp) VALUES ($1,$2,$3,$4,$5)',
+      [id, token, audience, redirect, exp]
+    );
+    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http');
+    const host = req.get('host') || (process.env.FRONTEND_PUBLIC_URL ? new URL(process.env.FRONTEND_PUBLIC_URL).host : 'localhost');
+    const base = `${proto}://${host}`.replace(/\/+$/, '');
+    res.json({ url: `${base}/m/${id}` });
+  } catch (e) {
+    console.error('magic link generation error:', e);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
 });
 
 // Short alias redemption: GET /m/:id
-app.get('/m/:id', (req, res) => {
-  const rec = magicAliases.get(req.params.id);
-  magicAliases.delete(req.params.id); // one-time use
-  if (!rec) return res.status(404).send('Lien invalide');
-  if (rec.exp < Date.now()) return res.status(410).send('Lien expiré');
-  const payload = verifyToken(rec.token);
-  if (!payload) return res.status(401).send('Token invalide');
-  const aud = payload.aud || rec.aud || 'admin';
-  setAuthCookie(res, createToken({ aud }, Math.floor((rec.exp - Date.now())/1000)), req);
-  const red = isSafeRedirect(rec.redirect) ? rec.redirect : (aud === 'client' ? '/events' : '/admin');
-  res.redirect(red);
+app.get('/m/:id', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      'SELECT * FROM magic_links WHERE id=$1',
+      [req.params.id]
+    );
+    const rec = rows[0];
+    if (!rec) return res.status(404).send('Lien invalide');
+    if (rec.exp < Date.now()) {
+      await pool.query('DELETE FROM magic_links WHERE id=$1', [req.params.id]);
+      return res.status(410).send('Lien expiré');
+    }
+    const payload = verifyToken(rec.token);
+    if (!payload) return res.status(401).send('Token invalide');
+    const aud = payload.aud || rec.aud || 'admin';
+    const remaining = Math.floor((rec.exp - Date.now()) / 1000);
+    setAuthCookie(res, createToken({ aud }, remaining), req);
+    const red = isSafeRedirect(rec.redirect) ? rec.redirect : (aud === 'client' ? '/events' : '/admin');
+    res.redirect(red);
+  } catch (e) {
+    console.error('magic link redemption error:', e);
+    res.status(500).send('Erreur serveur');
+  }
 });
 
 async function init() {

@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { getEvents, createEvent, updateEvent, deleteEvent, generateMagicLink, logout } from '../api.js';
 import Modal from '../components/Modal.jsx';
 import customLogo from '../assets/custom-logo.svg';
+import bsrqLogo from '../assets/bsrq.png';
 
 // Composant de fond animé
 const AnimatedBackground = () => {
@@ -444,37 +445,55 @@ export default function Admin() {
       overflow: 'hidden'
     }}>
       <AnimatedBackground />
-      
-      <div style={{ position: 'relative', zIndex: 10, padding: '2rem' }}>
-        <div style={{ position: 'absolute', top: '1.5rem', right: '1.5rem' }}>
-          <button
-            onClick={async () => {
-              try { await logout(); } catch {}
-              try { navigate('/login?aud=admin', { replace: true }); } catch { window.location.assign('/login?aud=admin'); }
-            }}
-            style={{
-              background: 'linear-gradient(45deg, #ef4444, #b91c1c)',
-              color: 'white',
-              border: 'none',
-              padding: '0.6rem 1rem',
-              borderRadius: '12px',
-              fontWeight: '600',
-              boxShadow: '0 4px 15px rgba(0,0,0,0.2)',
-              cursor: 'pointer',
-              transition: 'all 0.3s ease'
-            }}
-            onMouseEnter={(e) => {
-              e.target.style.transform = 'translateY(-2px)';
-              e.target.style.boxShadow = '0 8px 25px rgba(239, 68, 68, 0.4)';
-            }}
-            onMouseLeave={(e) => {
-              e.target.style.transform = 'translateY(0)';
-              e.target.style.boxShadow = '0 4px 15px rgba(0,0,0,0.2)';
-            }}
-          >
-            Déconnexion
-          </button>
+
+      {/* Sticky navbar */}
+      <nav style={{
+        position: 'sticky',
+        top: 0,
+        zIndex: 100,
+        background: 'rgba(15,20,40,0.85)',
+        backdropFilter: 'blur(20px)',
+        borderBottom: '1px solid rgba(255,255,255,0.08)',
+        padding: '0 1.5rem',
+        height: 56,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <img src={bsrqLogo} alt="BSRQ" style={{ height: 26, objectFit: 'contain' }} />
+          <span style={{ fontSize: 13, fontWeight: 700, color: 'rgba(255,255,255,0.4)', letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+            Admin
+          </span>
         </div>
+        <button
+          onClick={async () => {
+            try { await logout(); } catch {}
+            window.location.replace('/login?aud=admin');
+          }}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            background: 'rgba(239,68,68,0.15)',
+            border: '1px solid rgba(239,68,68,0.35)',
+            borderRadius: 10,
+            padding: '0 14px',
+            height: 36,
+            color: '#fca5a5',
+            fontSize: 13,
+            fontWeight: 700,
+            cursor: 'pointer',
+            transition: 'background 0.2s',
+          }}
+          onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.28)'; }}
+          onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.15)'; }}
+        >
+          ⏻ Se déconnecter
+        </button>
+      </nav>
+
+      <div style={{ position: 'relative', zIndex: 10, padding: '2rem' }}>
         {/* En-tête */}
         <header style={{
           textAlign: 'center',

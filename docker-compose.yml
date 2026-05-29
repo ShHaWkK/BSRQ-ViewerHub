@@ -28,6 +28,10 @@ services:
       PORT: ${PORT}
       POLL_INTERVAL_DEFAULT: ${POLL_INTERVAL_DEFAULT}
       SEED_ON_START: ${SEED_ON_START}
+      AUTH_SECRET: ${AUTH_SECRET}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      CLIENT_PASSWORD: ${CLIENT_PASSWORD}
+      MAGIC_DEFAULT_TTL_DAYS: ${MAGIC_DEFAULT_TTL_DAYS}
     ports:
       - "127.0.0.1:4000:4000"   # <— uniquement en local
     restart: always

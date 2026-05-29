@@ -82,9 +82,9 @@ export default function Login({ forceAud, forceRedirect }) {
         for (let i = 0; i < delays.length; i++) {
           if (delays[i] > 0) await new Promise(r => setTimeout(r, delays[i]));
           const ok = await check();
-          if (ok) { navigate(target, { replace: true }); return; }
+          if (ok) { window.location.replace(target); return; }
         }
-        try { window.location.assign(target); } catch { navigate(target, { replace: true }); }
+        window.location.replace(target);
       }
     } catch {
       setError('Erreur réseau');
