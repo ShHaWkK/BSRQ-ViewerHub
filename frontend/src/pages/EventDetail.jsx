@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import { getEvent, addStream, removeStream, pauseEvent, startEvent, reactivateStream, updateStream, pauseStream, startStream, toggleStreamFavorite, getYoutubeTitle, logout } from '../api.js';
+import { endEvent, reopenEvent, getEvent, addStream, removeStream, pauseEvent, startEvent, reactivateStream, updateStream, pauseStream, startStream, toggleStreamFavorite, getYoutubeTitle, logout } from '../api.js';
 import bsrqLogo from '../assets/bsrq.png';
 
 // Composant de particules flottantes
@@ -526,6 +526,21 @@ export default function EventDetail() {
     setIsToggling(false);
   };
 
+  // Clore le direct à la main, ou le rouvrir après une erreur
+  const handleEndToggle = async () => {
+    const ended = event?.status === 'ended';
+    if (!ended && !window.confirm('Clore le direct ? Le suivi s\'arrête et le rapport est créé.')) return;
+    setIsToggling(true);
+    try {
+      if (ended) await reopenEvent(id);
+      else await endEvent(id);
+      await refresh();
+    } catch (error) {
+      console.error('Erreur lors de la clôture du direct:', error);
+    }
+    setIsToggling(false);
+  };
+
   const handleUpdateStream = async (streamId, updateData) => {
     try {
       await updateStream(id, streamId, updateData);
@@ -743,6 +758,19 @@ export default function EventDetail() {
             >
               {isToggling ? '⏳ Chargement...' : (isPaused ? '▶️ Démarrer' : '⏸️ Pause')}
             </button>
+            <button
+              onClick={handleEndToggle}
+              disabled={isToggling}
+              className="btn btn--outline"
+              style={{ padding: '1rem 2rem', fontSize: '1.1rem' }}
+            >
+              {event?.status === 'ended' ? 'Rouvrir le direct' : 'Clore le direct'}
+            </button>
+            {event?.status === 'ended' && (
+              <Link to={`/event/${event.id}/report`} className="btn btn--primary" style={{ padding: '1rem 2rem', fontSize: '1.1rem', textDecoration: 'none' }}>
+                Voir le rapport
+              </Link>
+            )}
           </div>
 
           {/* Boutons de navigation vers Dashboard et LiveViewer */}

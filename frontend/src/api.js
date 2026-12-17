@@ -200,3 +200,30 @@ export async function logout() {
   });
   return readJsonOrThrow(res);
 }
+
+// --- Historique des lancements ---
+export async function getHistory() {
+  return readJsonOrThrow(await fetchWithFallback('/history', { credentials: 'include' }));
+}
+
+export async function getReport(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/report`, { credentials: 'include' }));
+}
+
+// Relit tout de suite les vues des rediffusions (le serveur limite à une fois toutes les 5 min)
+export async function refreshStats(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/stats/refresh`, { method: 'POST', credentials: 'include' }));
+}
+
+export async function endEvent(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/end`, { method: 'POST', credentials: 'include' }));
+}
+
+export async function reopenEvent(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/reopen`, { method: 'POST', credentials: 'include' }));
+}
+
+// URL d'un export CSV, à utiliser comme lien de téléchargement
+export function csvUrl(path) {
+  return joinUrl(API, path);
+}
