@@ -12,7 +12,7 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 1. Copier la configuration et renseigner la clé API YouTube :
  ```bash
   cp .env.example .env
-  # éditer .env et remplir YT_API_KEY (clé de test fournie : AIzaSyBlUDVUOoMXG-sFzSR0DbJN7r070DmavIw)
+  # éditer .env et remplir YT_API_KEY avec votre propre clé YouTube Data API v3
   ```
 2. Lancer :
    ```bash
