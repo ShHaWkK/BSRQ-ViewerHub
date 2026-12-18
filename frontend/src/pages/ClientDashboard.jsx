@@ -4,6 +4,7 @@ import AppHeader from '../components/AppHeader.jsx';
 import AreaChart from '../components/AreaChart.jsx';
 import useLiveEvent from '../hooks/useLiveEvent.js';
 import { SERIES, num, pct, time } from '../lib/format.js';
+import { csvUrl } from '../api.js';
 
 const CONNECTION = {
   connecting: 'Connexion…',
@@ -12,8 +13,8 @@ const CONNECTION = {
   ended: 'Direct terminé',
 };
 
-// Régie : audience en direct d'un évènement
-export default function ClientDashboard() {
+// Régie : audience en direct d'un évènement (en mode admin : retour à la gestion et exports CSV)
+export default function ClientDashboard({ admin = false }) {
   const { id } = useParams();
   const { event, state, history, connection, error } = useLiveEvent(id);
 
@@ -30,15 +31,17 @@ export default function ClientDashboard() {
   const ended = event?.status === 'ended' || connection === 'ended';
 
   if (error) {
-    return <div className="rs"><AppHeader /><main className="rs-main"><p className="rs-alert">{error}</p></main></div>;
+    return <div className="rs"><AppHeader admin={admin} /><main className="rs-main"><p className="rs-alert">{error}</p></main></div>;
   }
 
   return (
     <div className="rs">
-      <AppHeader right={<span className="rs-hide-m n">{CONNECTION[connection]}</span>} />
+      <AppHeader admin={admin} right={<span className="rs-hide-m n">{CONNECTION[connection]}</span>} />
       <main className="rs-main">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <Link to="/events" className="rs-crumb">Évènements</Link>
+          {admin
+            ? <Link to={`/admin/event/${id}`} className="rs-crumb">Gestion de l'évènement</Link>
+            : <Link to="/events" className="rs-crumb">Évènements</Link>}
           <div className="rs-row">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {ended ? <span className="rs-sub">Direct terminé</span> : event?.startedAt ? <span className="rs-live">En direct</span> : <span className="rs-sub">En attente du direct</span>}
@@ -95,6 +98,20 @@ export default function ClientDashboard() {
             </table>
           )}
         </section>
+
+        {admin && (
+          <section className="rs-section">
+            <h2 className="rs-h2">Exports CSV</h2>
+            <p className="rs-sub" style={{ margin: 0 }}>Relevés depuis le début du direct, séparateur « ; », lisibles dans Excel.</p>
+            <div className="rs-actions">
+              <a className="rs-btn" href={csvUrl(`/events/${id}/history.csv`)} download>Total</a>
+              <a className="rs-btn" href={csvUrl(`/events/${id}/streams/history.csv`)} download>Tous les streams</a>
+              {streams.map(s => (
+                <a key={s.id} className="rs-btn rs-btn--sm" href={csvUrl(`/events/${id}/streams/${s.id}/history.csv`)} download>{s.label}</a>
+              ))}
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );

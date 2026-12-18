@@ -8,7 +8,6 @@ import ProtectedRoute from './components/ProtectedRoute.jsx';
 import ClientHome from './pages/ClientHome.jsx';
 import History from './pages/History.jsx';
 import Report from './pages/Report.jsx';
-import './styles.css';
 import './theme.css';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import Spinner from './components/Spinner.jsx';

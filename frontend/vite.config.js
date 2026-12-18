@@ -15,12 +15,15 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: devProxyTarget,
-        changeOrigin: true,
+        // Garder l'hôte du navigateur : les liens d'accès générés pointent alors vers le site, pas vers le backend
+        changeOrigin: false,
         secure: false,
         ws: true,
         // Le frontend émet '/api/...' -> on retire le préfixe pour frapper le backend
         rewrite: (path) => path.replace(/^\/api/, ''),
       },
+      // Liens d'accès courts (/m/<id>) : comme nginx en production, ils vont au backend
+      '/m/': { target: devProxyTarget, changeOrigin: false },
     },
   },
 });
