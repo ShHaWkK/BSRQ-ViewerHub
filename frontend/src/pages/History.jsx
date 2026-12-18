@@ -87,7 +87,7 @@ export default function History() {
                   {bars.map(l => (
                     <div key={l.id}>
                       <span className="n" style={{ fontSize: 15, fontWeight: 600 }}>{num(l.peak)}</span>
-                      <span style={{ fontSize: 13, color: 'var(--rs-muted)', textAlign: 'center' }}>{l.name}</span>
+                      <span className="rs-bars__name">{l.name}</span>
                     </div>
                   ))}
                 </div>
@@ -96,7 +96,7 @@ export default function History() {
               {launches.length > 1 && (
                 <div className="rs-section">
                   <h2 className="rs-h2">Comparer deux lancements</h2>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
                     {[0, 1].map(i => (
                       <select key={i} className="rs-field" aria-label={`Lancement ${i + 1}`} value={cmp[i] || ''}
                         onChange={e => setCmp(c => (i ? [c[0], e.target.value] : [e.target.value, c[1]]))}>
