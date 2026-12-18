@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import logo from '../assets/road-to-stats.png';
+import logo from '../assets/bsrq.png';
 import { safeRedirect } from '../lib/redirect.js';
 
 // Connexion par mot de passe, côté client ou administrateur
@@ -47,7 +47,7 @@ export default function Login({ forceAud, forceRedirect }) {
   return (
     <div className="rs rs-login">
       <div className="rs-login__brand">
-        <img src={logo} alt="Road to Stats et Arianespace" />
+        <img src={logo} alt="Road to Stats, BSRQ et Arianespace" />
         <svg className="rs-login__curve" viewBox="0 0 600 200" preserveAspectRatio="none" aria-hidden="true"
           style={{ position: 'absolute', left: 0, right: 0, bottom: 210, width: '100%', height: '40%', opacity: 0.22 }}>
           <path d="M0,190 C120,185 160,170 220,120 C270,75 300,30 340,28 C400,25 450,80 600,95 L600,200 L0,200 Z" style={{ fill: 'var(--brand)' }} />

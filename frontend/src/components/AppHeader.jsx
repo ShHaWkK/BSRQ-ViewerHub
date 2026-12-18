@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link, NavLink } from 'react-router-dom';
-import logo from '../assets/road-to-stats.png';
+import logo from '../assets/bsrq.png';
 import LogoutButton from './LogoutButton.jsx';
 
 // En-tête commun : logo, navigation, déconnexion (variante admin avec ses propres liens)
@@ -10,7 +10,7 @@ export default function AppHeader({ right, admin = false }) {
     <header className="rs-header">
       <div className="rs-header__in">
         <Link to={home} className="rs-header__logo" aria-label="Road to Stats, accueil">
-          <img src={logo} alt="Road to Stats et Arianespace" />
+          <img src={logo} alt="Road to Stats, BSRQ et Arianespace" />
         </Link>
         <nav className="rs-nav" aria-label="Navigation principale">
           <NavLink to={home} className={({ isActive }) => (isActive ? 'is-active' : '')}>Évènements</NavLink>
