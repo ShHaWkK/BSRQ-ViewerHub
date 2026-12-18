@@ -23,16 +23,12 @@ export default class ErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="app-bg">
-          <div className="container" style={{ paddingTop: '6vh' }}>
-            <div className="card" style={{ maxWidth: 800, margin: '0 auto' }}>
-              <h2 style={{ marginTop: 0 }}>Un problème est survenu</h2>
-              <p className="muted">Nous avons intercepté une erreur d’exécution. Les détails ont été consignés dans la console.</p>
-              <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, background: 'rgba(0,0,0,0.2)', padding: 12, borderRadius: 8 }}>
-                {(this.state.error && this.state.error.message) || 'Erreur inconnue'}
-                {'\n'}
-                {(this.state.info && this.state.info.componentStack) || ''}
-              </pre>
+        <div className="rs rs-spinner--page">
+          <div className="rs-modal__box" role="alert">
+            <h1 className="rs-h2">Un problème est survenu</h1>
+            <p className="rs-sub" style={{ margin: 0 }}>La page n'a pas pu s'afficher. Rechargez-la ; si le problème continue, contactez votre interlocuteur BSRQ.</p>
+            <div className="rs-modal__foot">
+              <button type="button" className="rs-btn rs-btn--brand" onClick={() => window.location.reload()}>Recharger la page</button>
             </div>
           </div>
         </div>
