@@ -9,7 +9,8 @@ export default function Modal({
   confirmText = 'Valider',
   isSubmitting = false,
   disableConfirm = false,
-  ariaDescribedBy
+  ariaDescribedBy,
+  danger = false,
 }) {
   const contentRef = useRef(null);
   const titleId = 'modal-title';
@@ -57,27 +58,16 @@ export default function Modal({
 
   if (!isOpen) return null;
   return (
-    <div className="modal-backdrop">
-      <div
-        className="modal-content"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={ariaDescribedBy}
-        tabIndex={-1}
-        ref={contentRef}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-          <h3 id={titleId} style={{ margin: 0 }}>{title}</h3>
-          <button onClick={onClose} className="btn-secondary" aria-label="Fermer la fenêtre">✖</button>
-        </div>
-        <div style={{ marginBottom: '1rem' }}>
-          {children}
-        </div>
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-          <button onClick={onClose} className="btn-secondary">Annuler</button>
-          <button onClick={onConfirm} className="btn-primary" disabled={isSubmitting || disableConfirm}>
-            {isSubmitting ? '⏳ En cours...' : confirmText}
+    <div className="rs-modal" onMouseDown={e => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <div className="rs-modal__box" role="dialog" aria-modal="true" aria-labelledby={titleId}
+        aria-describedby={ariaDescribedBy} tabIndex={-1} ref={contentRef}>
+        <h2 id={titleId} className="rs-h2">{title}</h2>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>{children}</div>
+        <div className="rs-modal__foot">
+          <button type="button" onClick={onClose} className="rs-btn">Annuler</button>
+          <button type="button" onClick={onConfirm} className={`rs-btn ${danger ? 'rs-btn--danger' : 'rs-btn--brand'}`}
+            disabled={isSubmitting || disableConfirm}>
+            {isSubmitting ? 'En cours…' : confirmText}
           </button>
         </div>
       </div>
