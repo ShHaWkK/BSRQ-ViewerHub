@@ -146,7 +146,9 @@ export async function listHistory(pool) {
     statsRefreshedAt: r.stats_refreshed_at,
   }));
   const record = launches.reduce((best, l) => (!best || l.peak > best.peak ? l : best), null);
-  const lastRefresh = launches.map(l => l.statsRefreshedAt).filter(Boolean).sort().at(-1) ?? null;
+  // Les dates viennent de Postgres en objets Date : on compare les instants, pas le texte
+  const lastMs = Math.max(0, ...launches.map(l => (l.statsRefreshedAt ? new Date(l.statsRefreshedAt).getTime() : 0)));
+  const lastRefresh = lastMs ? new Date(lastMs).toISOString() : null;
   return {
     launches,
     totals: {

@@ -180,6 +180,19 @@ describeDb('historique des lancements', () => {
     expect(res.body.streams.map(s => s.atEventPeak).sort()).toEqual([120, 300]);
   });
 
+  test('historique : la dernière mise à jour est la plus récente, pas la dernière par ordre alphabétique', async () => {
+    // « Wed Dec 16 » passe après « Fri Dec 18 » si l'on trie les dates comme du texte
+    await pool.query("UPDATE events SET stats_refreshed_at = '2026-12-18T10:00:00Z' WHERE id = $1", [eventId]);
+    await pool.query(`INSERT INTO events (id, name, poll_interval_ms, status, started_at, ended_at, stats_refreshed_at)
+      VALUES ('test-older', 'Vol ancien', 10000, 'ended', '2026-12-01T10:00:00Z', '2026-12-01T11:00:00Z', '2026-12-16T10:00:00Z')`);
+    try {
+      const res = await request(app).get('/history').set('Cookie', client);
+      expect(res.body.totals.lastRefresh).toBe('2026-12-18T10:00:00.000Z');
+    } finally {
+      await pool.query("DELETE FROM events WHERE id = 'test-older'");
+    }
+  });
+
   test('export CSV de l\'historique', async () => {
     const res = await request(app).get('/history.csv').set('Cookie', client);
     expect(res.status).toBe(200);

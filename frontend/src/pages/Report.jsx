@@ -19,7 +19,7 @@ function ReplayChart({ series }) {
         <path d={line} fill="none" style={{ stroke: 'var(--brand)' }} strokeWidth="2" vectorEffect="non-scaling-stroke" />
         <path d="M0,199.5 H1000" stroke="var(--rs-axis)" vectorEffect="non-scaling-stroke" />
       </svg>
-      <div className="rs-axis"><span>Fin du direct</span><span>+{last} jour{last > 1 ? 's' : ''}</span></div>
+      <div className="rs-axis"><span style={{ left: 0 }}>Fin du direct</span><span style={{ right: 0 }}>+{last} jour{last > 1 ? 's' : ''}</span></div>
     </div>
   );
 }

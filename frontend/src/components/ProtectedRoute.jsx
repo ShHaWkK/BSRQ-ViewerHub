@@ -9,25 +9,21 @@ export default function ProtectedRoute({ children, aud = 'admin' }) {
 
   useEffect(() => {
     let mounted = true;
-    const url = `/api/auth/check?aud=${encodeURIComponent(aud)}`;
+    // Un admin a aussi accès aux pages client
+    const auds = aud === 'client' ? ['client', 'admin'] : [aud];
     const attempt = async () => {
-      // Petit retry en cas de panne transitoire du backend
-      const tries = [0, 350, 1000];
-      for (let i = 0; i < tries.length; i++) {
+      // Nouvel essai seulement si le serveur ne répond pas ; un refus (401) est définitif
+      for (const wait of [0, 350, 1000]) {
+        if (wait) await new Promise(r => setTimeout(r, wait));
         try {
-          const res = await fetch(url, { credentials: 'include' });
-          if (!mounted) return;
-          if (res.ok) { setState('ok'); return; }
-        } catch {}
+          for (const a of auds) {
+            const res = await fetch(`/api/auth/check?aud=${encodeURIComponent(a)}`, { credentials: 'include' });
+            if (!mounted) return;
+            if (res.ok) { setState('ok'); return; }
+          }
+          break;
+        } catch { /* serveur injoignable : on réessaie */ }
         if (!mounted) return;
-        if (i < tries.length - 1) await new Promise(r => setTimeout(r, tries[i+1]));
-      }
-      // Fallback: autoriser un admin à accéder aux routes client
-      if (mounted && aud === 'client') {
-        try {
-          const adminRes = await fetch('/api/auth/check?aud=admin', { credentials: 'include' });
-          if (adminRes.ok) { setState('ok'); return; }
-        } catch {}
       }
       if (mounted) setState('nope');
     };

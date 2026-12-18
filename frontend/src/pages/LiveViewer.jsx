@@ -44,11 +44,13 @@ export default function LiveViewer() {
             <div className="rs-panel">
               <div className="rs-video">
                 <iframe key={main.id} src={embed(main, false)} title={main.label} allow="autoplay; encrypted-media; picture-in-picture" allowFullScreen />
-                {main.online && <span className="rs-tag">En direct</span>}
               </div>
               <div style={{ padding: '14px 16px', display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
                 <div>
-                  <div style={{ fontWeight: 600, fontSize: 17 }}>{main.label}</div>
+                  <div style={{ fontWeight: 600, fontSize: 17, display: 'flex', gap: 12, alignItems: 'center' }}>
+                    {main.label}
+                    {main.online && <span className="rs-live" style={{ fontSize: 13 }}>En direct</span>}
+                  </div>
                   <div className="rs-sub n">{num(main.current)} spectateurs, {pct(main.current, state.total)} du total</div>
                 </div>
                 <span className="rs-sub">Son activé</span>
@@ -60,11 +62,12 @@ export default function LiveViewer() {
                 <div key={s.id} className="rs-panel" style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: 12, padding: 8, alignItems: 'center' }}>
                   <div className="rs-video">
                     <iframe src={embed(s, true)} title={s.label} allow="autoplay; encrypted-media" tabIndex={-1} />
-                    {s.online && <span className="rs-tag" style={{ fontSize: 10, top: 4, left: 4 }}>En direct</span>}
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
                     <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.label}</span>
-                    <span className="rs-sub n">{s.online ? `${num(s.current)} spect.` : 'Hors ligne'}</span>
+                    {s.online
+                      ? <span className="rs-live n" style={{ fontSize: 13, fontWeight: 500 }}>{num(s.current)} spect.</span>
+                      : <span className="rs-sub">Hors ligne</span>}
                     <button type="button" className="rs-btn" style={{ height: 34, alignSelf: 'flex-start' }} onClick={() => setMainId(s.id)}>Écouter</button>
                   </div>
                 </div>
