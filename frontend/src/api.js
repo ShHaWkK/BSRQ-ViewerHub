@@ -190,6 +190,11 @@ export async function generateMagicLink(redirect, ttlSec = 60 * 60 * 24 * 60, au
   });
   const data = await readJsonOrThrow(res);
   if (!data?.url) throw new Error('Réponse invalide lors de la génération du magic link');
+  // Le lien passe par le préfixe de l'API (/api/m/…) : tout proxy qui sert l'API le transmet au backend,
+  // même s'il n'a pas de règle dédiée à /m/ (cas du nginx de staging)
+  // L'adresse est celle du site ouvert par l'admin (le proxy peut masquer le port ou le protocole au backend)
+  const { pathname } = new URL(data.url, window.location.origin);
+  if (API_IS_RELATIVE && pathname.startsWith('/m/')) return `${window.location.origin}${API.replace(/\/+$/, '')}${pathname}`;
   return data.url;
 }
 
