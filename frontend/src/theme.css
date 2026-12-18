@@ -48,7 +48,8 @@ body { margin: 0; background: var(--rs-bg); color: var(--rs-text); }
   max-width: 1280px; margin: 0 auto; padding: 0 32px; height: 60px;
   display: flex; align-items: center; gap: 28px;
 }
-.rs-header__logo img { height: 34px; display: block; }
+.rs-header__logo img { height: 40px; display: block; }
+.rs-print-logo { display: none; }
 .rs-nav { display: flex; gap: 22px; flex: 1; }
 .rs-nav a { text-decoration: none; color: var(--rs-muted); font-size: 15px; padding: 18px 0 16px; border-bottom: 2px solid transparent; }
 .rs-nav a.is-active { color: var(--rs-text); border-bottom-color: var(--brand); }
@@ -174,7 +175,7 @@ select.rs-field { width: 100%; min-width: 0; text-overflow: ellipsis; }
 /* Portable */
 @media (max-width: 760px) {
   .rs-header__in { padding: 0 20px; height: 56px; gap: 16px; }
-  .rs-header__logo img { height: 28px; }
+  .rs-header__logo img { height: 32px; }
   .rs-nav { gap: 16px; }
   .rs-header__right .rs-hide-m { display: none; }
   .rs-main { padding: 20px 20px 48px; gap: 28px; }
@@ -204,5 +205,9 @@ select.rs-field { width: 100%; min-width: 0; text-overflow: ellipsis; }
 @media print {
   .rs { background: #fff; color: #000; }
   .rs-header, .rs-actions, .rs-btn { display: none !important; }
+  /* Logo blanc : imprimé sur un bandeau bleu nuit pour rester visible */
+  .rs-print-logo { display: inline-block; align-self: flex-start; background: #0b1630; padding: 12px 16px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .rs-print-logo img { height: 48px; display: block; }
+  .rs-grid-2, .rs-grid-replay { grid-template-columns: minmax(0, 1fr) !important; gap: 24px; }
   .rs-kpi__label, .rs-kpi__note, .rs-sub, .rs-table thead th { color: #444; }
 }

@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { getReport, refreshStats } from '../api.js';
 import AppHeader from '../components/AppHeader.jsx';
 import AreaChart from '../components/AreaChart.jsx';
+import logo from '../assets/bsrq.png';
 import { SERIES, duration, longDate, num, pct, relativeDay, signed, time } from '../lib/format.js';
 
 function ReplayChart({ series }) {
@@ -70,6 +71,7 @@ export default function Report() {
       <AppHeader />
       <main className="rs-main">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="rs-print-logo"><img src={logo} alt="Road to Stats, BSRQ et Arianespace" /></div>
           <Link to="/history" className="rs-crumb">Historique des lancements</Link>
           <div className="rs-row">
             <div style={{ flex: '1 1 520px', display: 'flex', flexDirection: 'column', gap: 6 }}>
