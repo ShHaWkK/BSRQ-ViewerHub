@@ -1,12 +1,12 @@
 # Étape de build
-FROM node:18-alpine AS build
+FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN npm install --production
+RUN npm ci --omit=dev || npm install --omit=dev
 COPY . .
 
 # Étape finale
-FROM node:18-alpine
+FROM node:20-alpine
 WORKDIR /app
 COPY --from=build /app /app
 EXPOSE 4000

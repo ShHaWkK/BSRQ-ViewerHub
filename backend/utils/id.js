@@ -1,4 +1,6 @@
-// Génère un identifiant simple en base36
+import crypto from 'node:crypto';
+
+// Identifiant court, imprévisible (utilisé aussi pour les liens magiques)
 export function genId() {
-  return Math.random().toString(36).substring(2, 10);
+  return crypto.randomBytes(9).toString('base64url');
 }
