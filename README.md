@@ -12,7 +12,7 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 1. Copier la configuration et renseigner la clé API YouTube :
  ```bash
   cp .env.example .env
-  # éditer .env et remplir YT_API_KEY (clé de test fournie : AIzaSyBlUDVUOoMXG-sFzSR0DbJN7r070DmavIw)
+  # éditer .env et remplir YT_API_KEY avec votre propre clé YouTube Data API v3
   ```
 2. Lancer :
    ```bash
@@ -35,8 +35,33 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 
 3. Ouvrir http://localhost:3000 pour accéder au back‑office.
 
+## Historique des lancements & rediffusions
+- Un direct passe en `ended` tout seul quand YouTube indique la fin (`actualEndTime`) et qu'aucun stream n'est plus en ligne depuis `END_GRACE_MINUTES`. L'admin peut aussi le clore ou le rouvrir (`POST /events/:id/end`, `/reopen`).
+- À la clôture, le pic, l'heure du pic et la moyenne sont figés, et les vues/likes/commentaires de chaque vidéo sont enregistrés comme référence « fin du direct ».
+- Ensuite, les vues des rediffusions sont mises à jour depuis YouTube : toutes les heures la 1re semaine, toutes les 6 h jusqu'à J+30, puis une fois par jour (1 unité de quota pour 50 vidéos).
+- Pages : `/history` (tous les lancements, comparaison, export CSV) et `/event/:id/report` (rapport, courbe, rediffusions, impression PDF).
+- API : `GET /history`, `GET /history.csv`, `GET /events/:id/report`, `POST /events/:id/stats/refresh` (au plus toutes les 5 min).
+
+### Tester en local sans clé YouTube
+```bash
+cd backend && node tools/fake-youtube.js        # fausse API sur :4100
+```
+```bash
+cd backend && DB_URL=postgres://... node tools/seed-demo.js   # 3 lancements terminés de démo
+```
+```bash
+cd backend && YT_API_BASE=http://127.0.0.1:4100 DB_URL=postgres://... ADMIN_PASSWORD=admin CLIENT_PASSWORD=client AUTH_SECRET=dev npm start
+```
+```bash
+cd frontend && npm run dev
+```
+Tests d'intégration (Postgres requis) :
+```bash
+cd backend && TEST_DB_URL=postgres://.../base_de_test npm test
+```
+
 ## Historique & Exports rapides
-- Fenêtre d'historique configurable via `minutes` (SSE et endpoints REST), avec limite ajustable par variable d'environnement `MAX_HISTORY_MINUTES` (défaut 10080 = 7 jours).
+- Fenêtre d'historique configurable via `minutes` (SSE et endpoints REST), avec limite ajustable par variable d'environnement `MAX_HISTORY_MINUTES` (défaut 10080 = 7 jours ; ne s'applique plus aux directs terminés, consultables en entier).
 - Endpoints:
   - `GET /events/:id/stream?minutes=180` (SSE) — inclut un historique initial de la fenêtre demandée.
   - `GET /events/:id/history?minutes=180&streams=1` — JSON (total + par stream). Paramètres optionnels: `from`, `to` (ISO), `limit`, `afterTs`.
