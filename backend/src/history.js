@@ -167,7 +167,7 @@ export function replaySeries(statsByStream, endedAt, now = Date.now(), maxDays =
   const days = Math.min(maxDays, Math.max(0, Math.floor((now - end) / DAY)));
   const points = [];
   for (let d = 0; d <= days; d++) {
-    // J0 : relevé de fin du direct ; ensuite le dernier relevé de chaque journée
+    // J0 : relevé de fin du direct ; ensuite le dernier relevé de chaque journée (rien d'inventé avant le premier relevé)
     const limit = end + d * DAY;
     let total = 0;
     let any = false;
@@ -177,7 +177,6 @@ export function replaySeries(statsByStream, endedAt, now = Date.now(), maxDays =
         if (new Date(r.ts).getTime() <= limit) value = r.view_count;
         else break;
       }
-      if (value === null && d === 0 && rows.length) value = rows[0].view_count;
       if (value !== null) { total += Number(value); any = true; }
     }
     if (any) points.push({ day: d, views: total });
@@ -237,10 +236,8 @@ export async function getReport(pool, eventId, now = Date.now()) {
 
   const streamRows = streams.rows.map(s => {
     const rows = statsByStream.get(s.id) || [];
-    // Valeur à la fin du direct : relevé daté de la fin (ou, à défaut, le premier relevé)
-    const atEnd = endMs
-      ? (rows.filter(r => new Date(r.ts).getTime() <= endMs).at(-1) ?? rows[0] ?? null)
-      : null;
+    // Valeur à la fin du direct : dernier relevé daté au plus tard de la fin ; inconnue s'il n'y en a pas
+    const atEnd = endMs ? (rows.filter(r => new Date(r.ts).getTime() <= endMs).at(-1) ?? null) : null;
     const latest = rows.at(-1) || null;
     return {
       id: s.id,
@@ -261,6 +258,8 @@ export async function getReport(pool, eventId, now = Date.now()) {
   });
 
   const sum = (key) => streamRows.reduce((acc, s) => acc + (s[key] ?? 0), 0);
+  // Évolution depuis la fin : seulement sur les streams dont on connaît les vues à la fin
+  const known = streamRows.filter(s => s.views != null && s.viewsAtEnd != null);
   return {
     event: {
       id: ev.id,
@@ -278,7 +277,8 @@ export async function getReport(pool, eventId, now = Date.now()) {
     streams: streamRows,
     replay: {
       views: sum('views'),
-      viewsAtEnd: sum('viewsAtEnd'),
+      viewsAtEnd: known.length ? known.reduce((acc, s) => acc + s.viewsAtEnd, 0) : null,
+      growth: known.length ? known.reduce((acc, s) => acc + s.views - s.viewsAtEnd, 0) : null,
       likes: sum('likes'),
       comments: sum('comments'),
       series: ended ? replaySeries(statsByStream, ev.ended_at, now) : [],

@@ -18,6 +18,12 @@ import {
 dotenv.config();
 
 export const app = express();
+// Routes servies avec ou sans le préfixe /api : un proxy qui ne le retire pas (règle nginx du flux en direct
+// sur le staging, par exemple) fonctionne quand même
+app.use((req, res, next) => {
+  if (req.url === '/api' || req.url.startsWith('/api/')) req.url = req.url.slice(4) || '/';
+  next();
+});
 app.use(express.json());
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN, credentials: true }));
 // Faire confiance au proxy pour X-Forwarded-* (HTTPS derrière Nginx)
@@ -37,6 +43,8 @@ const IDLE_POLL_MS = Math.max(15, Number.parseInt(process.env.IDLE_POLL_SEC || '
 const END_GRACE_MS = Math.max(0, Number.parseFloat(process.env.END_GRACE_MINUTES ?? '10') || 0) * 60_000;
 // Pause après un quota YouTube épuisé
 const QUOTA_BACKOFF_MS = 15 * 60_000;
+// Au-delà, une clôture est « tardive » : les vues relevées ne sont plus celles de la fin du direct
+const LATE_END_MS = 2 * 3600_000;
 const MAX_HISTORY_MINUTES = Number.parseInt(process.env.MAX_HISTORY_MINUTES || '10080', 10) || 10080;
 // Relecture manuelle des vues : au plus une toutes les 5 minutes par évènement
 const MANUAL_REFRESH_MIN_MS = 5 * 60_000;
@@ -319,7 +327,8 @@ async function pollOnce(ev) {
   }
 
   const anyOnline = Object.values(streamStates).some(s => s.online);
-  if (anyOnline && !ev.started_at) {
+  // Début : dès qu'un stream est en direct ou que YouTube indique qu'il a commencé (ancien direct déjà fini)
+  if (!ev.started_at && (anyOnline || ev.streams.some(s => s.actual_start_at))) {
     const starts = ev.streams.map(s => s.actual_start_at).filter(Boolean).map(d => new Date(d).getTime());
     ev.started_at = new Date(starts.length ? Math.min(...starts) : now.getTime());
     await pool.query('UPDATE events SET started_at = $1 WHERE id = $2', [ev.started_at, ev.id]);
@@ -382,10 +391,12 @@ async function syncVideoInfo(stream, video) {
   );
 }
 
-// Fin automatique : au moins un stream terminé sur YouTube et plus aucun en direct depuis END_GRACE_MS
+// Fin automatique : direct fini sur YouTube et plus aucun stream en direct depuis END_GRACE_MS
 function shouldEnd(ev, now) {
-  if (!ev.started_at) return false;
-  if (!ev.streams.some(s => s.actual_end_at)) return false;
+  if (!ev.started_at || !ev.streams.length) return false;
+  // Fini sur YouTube, ou plus aucune vidéo lisible (toutes supprimées ou privées)
+  const finished = ev.streams.some(s => s.actual_end_at) || ev.streams.every(s => s.is_disabled);
+  if (!finished) return false;
   if (Object.values(ev.state.streams).some(s => s.online)) return false;
   const lastOnline = ev.lastOnlineAt ?? new Date(ev.started_at).getTime();
   return now - lastOnline >= END_GRACE_MS;
@@ -395,7 +406,14 @@ function shouldEnd(ev, now) {
 async function endEvent(ev, reason) {
   stopPolling(ev);
   const ends = ev.streams.map(s => s.actual_end_at).filter(Boolean).map(d => new Date(d).getTime());
-  const endedAt = new Date(ends.length ? Math.max(...ends) : Date.now());
+  let endedAt;
+  if (ends.length) endedAt = new Date(Math.max(...ends));
+  else {
+    // Pas d'heure de fin YouTube : dernier relevé avec des spectateurs, sinon maintenant
+    const { rows: [last] } = await pool.query(
+      'SELECT MAX(ts) AS ts FROM samples WHERE event_id = $1 AND total > 0', [ev.id]);
+    endedAt = new Date(last?.ts ?? Date.now());
+  }
   const startedAt = ev.started_at || ev.created_at || endedAt;
   const summary = await computeSummary(pool, ev.id, startedAt, endedAt);
   ev.status = 'ended';
@@ -409,9 +427,13 @@ async function endEvent(ev, reason) {
      WHERE id = $6`,
     [endedAt, summary.peak, summary.peakAt, summary.avg, startedAt, ev.id]
   );
-  // Vues à la fin du direct : le dernier relevé du direct, daté de la fin, sert de point de départ
+  // Vues à la fin du direct : le dernier relevé du direct, daté de la fin, sert de point de départ.
+  // Clôture bien après la fin (ancien direct) : les vues d'aujourd'hui ne sont pas celles de la fin,
+  // on les enregistre à leur vraie date et la valeur de fin reste inconnue.
+  const late = Date.now() - endedAt.getTime() > LATE_END_MS;
+  const statsAt = late ? new Date() : endedAt;
   const stats = ev.streams.filter(s => s.lastStats?.viewCount != null)
-    .map(s => ({ streamId: s.id, ts: endedAt, ...s.lastStats }));
+    .map(s => ({ streamId: s.id, ts: statsAt, ...s.lastStats }));
   if (stats.length) await insertVideoStats(pool, stats);
   else refreshEventStats(pool, ev.id).catch(e => console.error('Relevé de fin :', e.message));
   console.log(`Évènement ${ev.name} terminé (${reason}) : pic ${summary.peak}, moyenne ${summary.avg}`);
@@ -799,7 +821,7 @@ app.put('/events/:id/streams/:sid', requireAdmin, limiterWrites, streamRoute((bo
 })));
 
 // Exposés pour les tests d'intégration
-export const internals = { events, pollOnce, endEvent, stopPolling };
+export const internals = { events, pollOnce, endEvent, stopPolling, loadEvents };
 
 export async function init({ background = true } = {}) {
   await migrate();

@@ -193,6 +193,12 @@ describeDb('historique des lancements', () => {
     }
   });
 
+  test('les routes répondent aussi avec le préfixe /api (proxy qui ne le retire pas)', async () => {
+    const res = await request(app).get('/api/history').set('Cookie', client);
+    expect(res.status).toBe(200);
+    expect(res.body.launches.length).toBeGreaterThan(0);
+  });
+
   test('export CSV de l\'historique', async () => {
     const res = await request(app).get('/history.csv').set('Cookie', client);
     expect(res.status).toBe(200);
@@ -202,5 +208,65 @@ describeDb('historique des lancements', () => {
   test('un évènement terminé reste lisible au-delà de 7 jours', async () => {
     const res = await request(app).get(`/events/${eventId}/history?streams=1`).set('Cookie', client);
     expect(res.body.history.map(h => h.total).slice(0, 3)).toEqual([150, 420, 280]);
+  });
+
+  // Premier démarrage après la mise à jour : les anciens évènements arrivent « en cours » par défaut
+  describe('mise à jour du site avec d\'anciens lancements', () => {
+    const OLD_START = '2026-11-01T20:00:00.000Z';
+    const OLD_END = '2026-11-01T21:00:00.000Z';
+    const pollId = (id) => internals.pollOnce(internals.events.get(id));
+
+    beforeAll(async () => {
+      await pool.query(`INSERT INTO events (id, name, poll_interval_ms, created_at) VALUES
+        ('old-nodata', 'Ancien sans relevés', 10000, '2026-11-01T10:00:00Z'),
+        ('old-data', 'Ancien avec relevés', 10000, '2026-11-01T10:00:00Z'),
+        ('old-gone', 'Ancien vidéo supprimée', 10000, '2026-11-01T10:00:00Z')`);
+      await pool.query(`INSERT INTO streams (id, event_id, video_id, label) VALUES
+        ('s-nodata', 'old-nodata', 'CCCCCCCCCCC', 'C'),
+        ('s-data', 'old-data', 'DDDDDDDDDDD', 'D'),
+        ('s-gone', 'old-gone', 'EEEEEEEEEEE', 'E')`);
+      // Relevés de l'ancien site ; la migration a déduit le début du premier relevé non nul
+      for (const [id, sid] of [['old-data', 's-data'], ['old-gone', 's-gone']]) {
+        for (const [min, total] of [[5, 100], [20, 500], [40, 300]]) {
+          const ts = new Date(Date.parse(OLD_START) + min * 60_000).toISOString();
+          await pool.query('INSERT INTO samples (event_id, ts, total) VALUES ($1, $2, $3)', [id, ts, total]);
+          await pool.query('INSERT INTO stream_samples (event_id, stream_id, ts, concurrent_viewers) VALUES ($1, $2, $3, $4)', [id, sid, ts, total]);
+        }
+        await pool.query("UPDATE events SET started_at = (SELECT MIN(ts) FROM samples WHERE event_id = $1 AND total > 0) WHERE id = $1", [id]);
+      }
+      await internals.loadEvents({ poll: false });
+      yt.videos = {
+        CCCCCCCCCCC: video({ start: OLD_START, end: OLD_END, views: 4000 }),
+        DDDDDDDDDDD: video({ start: OLD_START, end: OLD_END, views: 9000 }),
+      };
+    });
+
+    test('un ancien lancement sans relevés se clôt avec ses vraies heures', async () => {
+      await pollId('old-nodata');
+      const ev = internals.events.get('old-nodata');
+      expect(ev.status).toBe('ended');
+      expect(new Date(ev.started_at).toISOString()).toBe(OLD_START);
+      expect(new Date(ev.ended_at).toISOString()).toBe(OLD_END);
+    });
+
+    test('un ancien lancement avec relevés garde son pic, sans inventer les vues de fin', async () => {
+      await pollId('old-data');
+      const ev = internals.events.get('old-data');
+      expect(ev.status).toBe('ended');
+      expect(ev.peak_total).toBe(500);
+      const res = await request(app).get('/events/old-data/report').set('Cookie', client);
+      expect(res.body.replay.views).toBe(9000);
+      expect(res.body.replay.viewsAtEnd).toBeNull(); // pas relevées à l'époque
+      expect(res.body.replay.growth).toBeNull();
+    });
+
+    test('toutes les vidéos supprimées : le direct se clôt à la fin des relevés', async () => {
+      for (let i = 0; i < 3; i++) await pollId('old-gone');
+      const ev = internals.events.get('old-gone');
+      expect(ev.streams.every(s => s.is_disabled)).toBe(true);
+      expect(ev.status).toBe('ended');
+      expect(new Date(ev.ended_at).toISOString()).toBe(new Date(Date.parse(OLD_START) + 40 * 60_000).toISOString());
+      expect(ev.peak_total).toBe(500);
+    });
   });
 });

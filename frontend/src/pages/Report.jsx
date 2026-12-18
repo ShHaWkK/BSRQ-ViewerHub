@@ -121,7 +121,7 @@ export default function Report() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <span className="rs-sub">Vues, tous streams</span>
                   <span style={{ fontSize: 44, fontWeight: 600, lineHeight: 1.1 }}>{num(replay.views)}</span>
-                  <span style={{ fontSize: 14, color: 'var(--rs-text-2)' }}>{signed(replay.views - replay.viewsAtEnd)} depuis la fin du direct</span>
+                  <span style={{ fontSize: 14, color: 'var(--rs-text-2)' }}>{replay.growth != null ? `${signed(replay.growth)} depuis la fin du direct` : 'Vues à la fin du direct non relevées'}</span>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', borderTop: '1px solid var(--rs-line)', paddingTop: 12 }}>
                   <div style={{ display: 'flex', flexDirection: 'column' }}><span className="rs-sub">Likes</span><span style={{ fontSize: 26, fontWeight: 600 }}>{num(replay.likes)}</span></div>
@@ -145,7 +145,7 @@ export default function Report() {
                           <span className="rs-swatch" style={{ background: color.get(s.id) }} />{s.label}
                         </span>
                       </th>
-                      <td className="r rs-hide-m" style={{ color: 'var(--rs-muted)' }}>{num(s.viewsAtEnd)}</td>
+                      <td className="r rs-hide-m" style={{ color: 'var(--rs-muted)' }}>{s.viewsAtEnd != null ? num(s.viewsAtEnd) : '–'}</td>
                       <td className="r strong">{num(s.views)}</td>
                       <td className="r">{s.views != null && s.viewsAtEnd != null ? signed(s.views - s.viewsAtEnd) : '–'}</td>
                       <td className="r rs-hide-m">{s.likes == null ? 'masqués' : num(s.likes)}</td>
