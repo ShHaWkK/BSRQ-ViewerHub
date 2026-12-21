@@ -4,7 +4,7 @@ import AreaChart from '../components/AreaChart.jsx';
 import AnimatedNumber from '../components/AnimatedNumber.jsx';
 import useAudience from '../hooks/useAudience.js';
 import { SERIES, num, pct, time } from '../lib/format.js';
-import { countdown, deltaPct } from '../lib/live.js';
+import { countdown, deltaPct, shortName } from '../lib/live.js';
 import { RecordBanner, TrendPill } from './ClientDashboard.jsx';
 import logo from '../assets/bsrq.png';
 
@@ -101,7 +101,8 @@ export default function ScreenMode() {
 
         <section className="rs-screen__chart" aria-label="Courbe d'audience">
           <AreaChart points={history} height={220} markers={peak ? [{ ts: peak.ts, label: 'Pic' }] : []}
-            compare={a.previousCurve} compareLabel={previous ? `${previous.name} au même moment du direct` : ''} />
+            compare={a.previousCurve} live={!ended}
+            compareName={previous ? shortName(previous.name) : ''} currentName={shortName(event?.name) || 'Ce direct'} />
         </section>
       </main>
     </div>

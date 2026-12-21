@@ -5,7 +5,7 @@ import AreaChart from '../components/AreaChart.jsx';
 import AnimatedNumber from '../components/AnimatedNumber.jsx';
 import useAudience from '../hooks/useAudience.js';
 import { SERIES, num, pct, signed, time } from '../lib/format.js';
-import { countdown, deltaPct } from '../lib/live.js';
+import { countdown, deltaPct, shortName } from '../lib/live.js';
 import { csvUrl } from '../api.js';
 
 const CONNECTION = {
@@ -134,7 +134,8 @@ export default function ClientDashboard({ admin = false }) {
         <section className="rs-section">
           <h2 className="rs-h2" style={{ marginBottom: 20 }}>Spectateurs depuis le début</h2>
           <AreaChart points={history} height={280} markers={peak ? [{ ts: peak.ts, label: 'Pic' }] : []}
-            compare={a.previousCurve} compareLabel={previous ? `${previous.name} au même moment du direct` : ''} />
+            compare={a.previousCurve} live={!ended}
+            compareName={previous ? shortName(previous.name) : ''} currentName={shortName(event?.name) || 'Ce direct'} />
         </section>
 
         <section className="rs-section">

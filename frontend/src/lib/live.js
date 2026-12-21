@@ -68,3 +68,10 @@ export function countdown(target, now = Date.now()) {
   if (h < 48) return `dans ${h} h ${String(m % 60).padStart(2, '0')}`;
   return `dans ${Math.round(h / 24)} jours`;
 }
+
+// Nom court d'un vol pour le graphique : « ArianeSpace, vol VA271 » -> « VA271 »
+export function shortName(name) {
+  if (!name) return '';
+  const m = String(name).match(/\b(V[A-Z]{1,2}\d+[A-Z]?)\b/);
+  return m ? m[1] : String(name).slice(0, 18);
+}
