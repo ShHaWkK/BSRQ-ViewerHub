@@ -8,6 +8,7 @@ import ProtectedRoute from './components/ProtectedRoute.jsx';
 import ClientHome from './pages/ClientHome.jsx';
 import History from './pages/History.jsx';
 import Report from './pages/Report.jsx';
+import ScreenMode from './pages/ScreenMode.jsx';
 import './theme.css';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import Spinner from './components/Spinner.jsx';
@@ -31,6 +32,7 @@ function App() {
           <Route path="/event/:id/dashboard" element={<ProtectedRoute aud="admin"><Dashboard /></ProtectedRoute>} />
           <Route path="/event/:id/stats" element={<ProtectedRoute aud="client"><ClientDashboard /></ProtectedRoute>} />
           <Route path="/event/:id/live" element={<ProtectedRoute aud="client"><LiveViewer /></ProtectedRoute>} />
+          <Route path="/event/:id/ecran" element={<ProtectedRoute aud="client"><ScreenMode /></ProtectedRoute>} />
           <Route path="/event/:id/report" element={<ProtectedRoute aud="client"><Report /></ProtectedRoute>} />
           <Route path="/history" element={<ProtectedRoute aud="client"><History /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/events" replace />} />

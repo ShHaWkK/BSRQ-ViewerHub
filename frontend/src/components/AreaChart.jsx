@@ -10,21 +10,26 @@ function niceStep(raw) {
   return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * pow;
 }
 
-// Courbe d'audience en SVG : aire en couleur de marque, repères verticaux, axe des heures
-export default function AreaChart({ points, height = 240, markers = [], now = null, label = 'Spectateurs' }) {
+// Courbe d'audience en SVG : aire en couleur de marque, repères verticaux, axe des heures.
+// compare : autre courbe ({ ts, total }) en pointillé sur la même période (lancement précédent).
+export default function AreaChart({ points, height = 240, markers = [], now = null, label = 'Spectateurs', compare = [], compareLabel = '' }) {
   const geo = useMemo(() => {
     const pts = (points || []).filter(p => p && p.ts != null).map(p => ({ t: new Date(p.ts).getTime(), v: Number(p.total) || 0 }));
     if (pts.length < 2) return null;
     const t0 = pts[0].t;
     const t1 = Math.max(pts.at(-1).t, now ? new Date(now).getTime() : 0);
-    const step = niceStep(Math.max(...pts.map(p => p.v), 1) / 3);
-    const max = Math.ceil((Math.max(...pts.map(p => p.v), 1) * 1.08) / step) * step;
+    const ref = (compare || []).map(p => ({ t: new Date(p.ts).getTime(), v: Number(p.total) || 0 }))
+      .filter(p => p.t >= t0 && p.t <= t1);
+    const top = Math.max(...pts.map(p => p.v), ...ref.map(p => p.v), 1);
+    const step = niceStep(top / 3);
+    const max = Math.ceil((top * 1.08) / step) * step;
     const grid = [];
     for (let v = step; v < max; v += step) grid.push(v);
     const x = (t) => ((t - t0) / Math.max(1, t1 - t0)) * W;
     const y = (v) => height - (v / max) * (height - 8);
     const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
     const area = `${line} L${x(pts.at(-1).t).toFixed(1)},${height} L0,${height} Z`;
+    const refLine = ref.length > 1 ? ref.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ') : null;
     // Heures de l'axe : 5 repères au plus, sans libellé répété sur un direct court
     const ticks = [];
     for (let i = 0; i <= 4; i++) {
@@ -37,8 +42,8 @@ export default function AreaChart({ points, height = 240, markers = [], now = nu
       .map(m => ({ ...m, x: x(new Date(m.ts).getTime()) }))
       .filter(m => m.x >= 0 && m.x <= W);
     const peak = pts.reduce((a, b) => (b.v > a.v ? b : a));
-    return { line, area, ticks, marks, peak, x, y, grid };
-  }, [points, height, markers, now]);
+    return { line, area, refLine, ticks, marks, peak, x, y, grid };
+  }, [points, height, markers, now, compare]);
 
   if (!geo) {
     return <div className="rs-empty" style={{ height }}>Pas encore assez de relevés pour tracer la courbe.</div>;
@@ -54,6 +59,10 @@ export default function AreaChart({ points, height = 240, markers = [], now = nu
             <path key={v} d={`M0,${geo.y(v).toFixed(1)} H${W}`} stroke="#fff" strokeOpacity="0.12" vectorEffect="non-scaling-stroke" />
           ))}
           <path d={geo.line} fill="none" style={{ stroke: 'var(--brand)' }} strokeWidth="2" vectorEffect="non-scaling-stroke" />
+          {geo.refLine && (
+            <path d={geo.refLine} fill="none" stroke="#fff" strokeOpacity="0.85" strokeWidth="2" strokeDasharray="6 5"
+              vectorEffect="non-scaling-stroke" />
+          )}
           {geo.marks.map(m => (
             <path key={m.label} d={`M${m.x.toFixed(1)},0 V${height}`} stroke="#C9D4E6" strokeDasharray="2 4"
               vectorEffect="non-scaling-stroke" opacity="0.7" />
@@ -81,6 +90,12 @@ export default function AreaChart({ points, height = 240, markers = [], now = nu
           return <span key={i} style={{ left: `${pos * 100}%`, transform: `translateX(${shift})` }}>{time(t)}</span>;
         })}
       </div>
+      {geo.refLine && compareLabel && (
+        <div className="rs-legend">
+          <span><i className="rs-legend__area" />Ce direct</span>
+          <span><i className="rs-legend__dash" />{compareLabel}</span>
+        </div>
+      )}
     </div>
   );
 }

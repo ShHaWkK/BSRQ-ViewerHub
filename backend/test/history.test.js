@@ -127,6 +127,25 @@ describeDb('historique des lancements', () => {
     expect(rows[0].n).toBe(6);
   });
 
+  test('un stream absent le temps d\'un relevé garde sa valeur au lieu de tomber à 0', async () => {
+    yt.videos = {
+      AAAAAAAAAAA: video({ viewers: 200, start: START, views: 5000 }),
+      BBBBBBBBBBB: video({ start: START, views: 2000 }), // concurrentViewers omis par YouTube
+    };
+    await poll();
+    let ev = internals.events.get(eventId);
+    expect(ev.state.total).toBe(280);
+    const b = Object.values(ev.state.streams).find(s => s.current === 80);
+    expect(b).toMatchObject({ online: true, estimated: true, likes: 50, comments: 5, views: 2000 });
+    // Toujours absent après plusieurs relevés : le stream retombe à 0
+    for (let i = 0; i < 3; i++) await poll();
+    ev = internals.events.get(eventId);
+    expect(ev.state.total).toBe(200);
+    yt.videos.BBBBBBBBBBB = video({ viewers: 80, start: START, views: 2000 });
+    await poll();
+    expect(internals.events.get(eventId).state.total).toBe(280);
+  });
+
   test('une panne de YouTube ne désactive pas les streams', async () => {
     yt.fail = 'down';
     for (let i = 0; i < 4; i++) await poll();
@@ -165,6 +184,21 @@ describeDb('historique des lancements', () => {
     const launch = res.body.launches.find(l => l.id === eventId);
     expect(launch).toMatchObject({ peak: 420, streamCount: 2, streamsStarted: 2 });
     expect(launch.views).toBe(8600); // derniers relevés pris pendant le direct
+  });
+
+  test('comparaison : le lancement suivant se compare au précédent, minute par minute', async () => {
+    const res = await request(app).post('/events').set('Cookie', admin).send({ name: 'Vol VA272', pollIntervalSec: 10 });
+    const next = internals.events.get(res.body.id);
+    internals.stopPolling(next);
+    const cmp = await request(app).get(`/events/${next.id}/compare`).set('Cookie', client);
+    expect(cmp.status).toBe(200);
+    expect(cmp.body.previous).toMatchObject({ id: eventId, name: 'Vol VA271', peak: 420 });
+    expect(cmp.body.series.length).toBeGreaterThan(0);
+    expect(cmp.body.series[0].minute).toBeGreaterThanOrEqual(0);
+    // Le premier lancement n'a pas de précédent
+    const first = await request(app).get(`/events/${eventId}/compare`).set('Cookie', client);
+    expect(first.body.previous).toBeNull();
+    await request(app).delete(`/events/${next.id}`).set('Cookie', admin);
   });
 
   test('mettre à jour : les vues des rediffusions sont relues', async () => {

@@ -232,3 +232,8 @@ export async function reopenEvent(eventId) {
 export function csvUrl(path) {
   return joinUrl(API, path);
 }
+
+// Lancement précédent, minute par minute depuis son début (comparaison en direct)
+export async function getCompare(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/compare`, { credentials: 'include' }));
+}
