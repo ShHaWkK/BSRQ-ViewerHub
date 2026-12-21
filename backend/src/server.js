@@ -10,6 +10,7 @@ import pool, { migrate } from './db.js';
 import { extractVideoId, generateAutoLabel } from '../utils/youtube.js';
 import { genId } from '../utils/id.js';
 import { fetchVideos, YoutubeError } from './youtube.js';
+import { idleDelayMs, liveValue, scheduledStart } from './live.js';
 import {
   computeSummary, getReport, insertVideoStats, listHistory, refreshEventStats,
   startStatsRefresher, toCsv,
@@ -220,6 +221,7 @@ function publicEvent(ev) {
     peak: ev.peak_total ?? null,
     peakAt: ev.peak_at ?? null,
     avg: ev.avg_total ?? null,
+    scheduledStartAt: ev.started_at ? null : ev.scheduledStartAt ?? null,
     streamCount: ev.streams.length,
     total: ev.state.total,
     quotaPausedUntil: ev.quotaPausedUntil ? new Date(ev.quotaPausedUntil) : null,
@@ -289,6 +291,14 @@ async function pollOnce(ev) {
     if (!video) {
       // Absente d'une réponse valide : vidéo supprimée, privée ou mauvais ID
       await handleStreamFailure(stream);
+      // Disparition passagère pendant le direct : dernière valeur gardée quelques relevés
+      const held = liveValue(stream, null);
+      if (held.online && !stream.is_disabled) {
+        streamStates[stream.id] = streamState(stream, held);
+        total += held.viewers;
+        samples.push({ streamId: stream.id, viewers: held.viewers });
+        ev.lastOnlineAt = now.getTime();
+      }
       continue;
     }
     if (stream.failure_count > 0) {
@@ -298,20 +308,13 @@ async function pollOnce(ev) {
     }
     await syncVideoInfo(stream, video);
 
-    const viewers = video.concurrentViewers ?? 0;
-    const online = video.concurrentViewers !== null && !video.actualEndAt;
-    if (online) ev.lastOnlineAt = now.getTime();
-    streamStates[stream.id] = {
-      id: stream.id,
-      label: stream.custom_title || stream.label,
-      current: viewers,
-      online,
-      ended: !!video.actualEndAt,
-      is_favorite: !!stream.is_favorite,
-    };
-    total += viewers;
-    samples.push({ streamId: stream.id, viewers });
+    stream.scheduled_start_at = video.scheduledStartAt;
     stream.lastStats = { viewCount: video.viewCount, likeCount: video.likeCount, commentCount: video.commentCount };
+    const value = liveValue(stream, video);
+    if (value.online) ev.lastOnlineAt = now.getTime();
+    streamStates[stream.id] = streamState(stream, value, !!video.actualEndAt);
+    total += value.viewers;
+    samples.push({ streamId: stream.id, viewers: value.viewers });
     if (video.viewCount !== null) {
       stats.push({ streamId: stream.id, ts: now, ...stream.lastStats });
     }
@@ -319,10 +322,7 @@ async function pollOnce(ev) {
   // Les streams déjà terminés restent visibles, à 0
   for (const stream of ev.streams) {
     if (!streamStates[stream.id] && stream.actual_end_at) {
-      streamStates[stream.id] = {
-        id: stream.id, label: stream.custom_title || stream.label, current: 0,
-        online: false, ended: true, is_favorite: !!stream.is_favorite,
-      };
+      streamStates[stream.id] = streamState(stream, { viewers: 0, online: false, estimated: false }, true);
     }
   }
 
@@ -351,7 +351,35 @@ async function pollOnce(ev) {
     await endEvent(ev, 'auto');
     return ev.poll_interval_ms;
   }
-  return anyOnline || ev.started_at ? ev.poll_interval_ms : Math.max(ev.poll_interval_ms, IDLE_POLL_MS);
+  if (anyOnline || ev.started_at) {
+    ev.scheduledStartAt = null;
+    return ev.poll_interval_ms;
+  }
+  // En attente du direct : rythme selon l'heure programmée sur YouTube
+  const scheduled = scheduledStart(active);
+  const at = scheduled === null ? null : new Date(scheduled);
+  if (String(at) !== String(ev.scheduledStartAt ?? null)) {
+    ev.scheduledStartAt = at;
+    broadcast(ev, { type: 'status', data: publicEvent(ev) });
+  }
+  return idleDelayMs(scheduled, { now: now.getTime(), pollMs: ev.poll_interval_ms, idleMs: IDLE_POLL_MS });
+}
+
+// État d'un stream envoyé aux écrans : spectateurs, état, j'aime, commentaires et vues
+function streamState(stream, value, ended = false) {
+  const st = stream.lastStats || {};
+  return {
+    id: stream.id,
+    label: stream.custom_title || stream.label,
+    current: value.viewers,
+    online: value.online,
+    estimated: value.estimated,
+    ended,
+    is_favorite: !!stream.is_favorite,
+    likes: st.likeCount ?? null,
+    comments: st.commentCount ?? null,
+    views: st.viewCount ?? null,
+  };
 }
 
 async function saveSamples(ev, ts, total, samples) {
@@ -535,7 +563,7 @@ app.get('/events', requireLogin, (req, res) => {
 });
 
 app.get('/events/:id', requireLogin, withEvent((req, res, ev) => {
-  res.json({ ...publicEvent(ev), streams: ev.streams.map(({ lastStats, ...s }) => s), state: ev.state });
+  res.json({ ...publicEvent(ev), streams: ev.streams.map(({ lastStats, held, ...s }) => s), state: ev.state });
 }));
 
 // Mettre à jour un évènement (nom + intervalle de relevé)
@@ -600,6 +628,28 @@ app.delete('/events/:id/streams/:sid', requireAdmin, limiterWrites, withEvent(as
   ev.streams = ev.streams.filter(s => s.id !== req.params.sid);
   delete ev.state.streams[req.params.sid];
   res.json({ ok: true });
+}));
+
+// Lancement précédent (le dernier terminé avant celui-ci), minute par minute depuis son début
+app.get('/events/:id/compare', requireLogin, withEvent(async (req, res, ev) => {
+  const ref = ev.started_at ? new Date(ev.started_at) : new Date();
+  const { rows: [prev] } = await pool.query(
+    `SELECT id, name, started_at, ended_at, peak_total FROM events
+     WHERE id <> $1 AND status = 'ended' AND COALESCE(is_deleted, FALSE) = FALSE
+       AND started_at IS NOT NULL AND started_at < $2 AND peak_total > 0
+     ORDER BY started_at DESC LIMIT 1`,
+    [ev.id, ref]
+  );
+  if (!prev) return res.json({ previous: null, series: [] });
+  const { rows } = await pool.query(
+    `SELECT FLOOR(EXTRACT(EPOCH FROM ts - $2::timestamptz) / 60)::int AS minute, ROUND(AVG(total))::int AS total
+     FROM samples WHERE event_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`,
+    [prev.id, prev.started_at, prev.ended_at ?? new Date()]
+  );
+  res.json({
+    previous: { id: prev.id, name: prev.name, startedAt: prev.started_at, endedAt: prev.ended_at, peak: prev.peak_total },
+    series: rows,
+  });
 }));
 
 app.get('/events/:id/now', requireLogin, withEvent((req, res, ev) => {
