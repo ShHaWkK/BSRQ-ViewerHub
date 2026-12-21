@@ -2,15 +2,29 @@ import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 
 import pool, { migrate } from './db.js';
 import { extractVideoId, generateAutoLabel } from '../utils/youtube.js';
 import { genId } from '../utils/id.js';
-import dotenv from 'dotenv';
+import { fetchVideos, YoutubeError } from './youtube.js';
+import { idleDelayMs, liveValue, scheduledStart } from './live.js';
+import {
+  computeSummary, getReport, insertVideoStats, listHistory, refreshEventStats,
+  startStatsRefresher, toCsv,
+} from './history.js';
 
 dotenv.config();
 
-const app = express();
+export const app = express();
+// Routes servies avec ou sans le préfixe /api : un proxy qui ne le retire pas (règle nginx du flux en direct
+// sur le staging, par exemple) fonctionne quand même
+app.use((req, res, next) => {
+  if (req.url === '/api' || req.url.startsWith('/api/')) req.url = req.url.slice(4) || '/';
+  next();
+});
 app.use(express.json());
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN, credentials: true }));
 // Faire confiance au proxy pour X-Forwarded-* (HTTPS derrière Nginx)
@@ -19,117 +33,106 @@ app.set('trust proxy', 1);
 const limiterWrites = rateLimit({ windowMs: 15 * 60 * 1000, max: 100 });
 const limiterLogin = rateLimit({ windowMs: 15 * 60 * 1000, max: 10 });
 
-const events = new Map(); // état en mémoire
-const clients = new Map(); // SSE clients par évènement
+const events = new Map(); // état en mémoire des évènements non supprimés
+const clients = new Map(); // clients SSE par évènement
 
-// --- Auth helpers ---
-const AUTH_SECRET = process.env.AUTH_SECRET || 'dev-secret';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'MqTw41SH99!';
-const CLIENT_PASSWORD = process.env.CLIENT_PASSWORD || 'Clientpw!';
+// --- Réglages du suivi ---
+const MIN_POLL_SEC = 5;
+// Tant qu'aucun stream n'a démarré, inutile de dépenser du quota toutes les 5 s
+const IDLE_POLL_MS = Math.max(15, Number.parseInt(process.env.IDLE_POLL_SEC || '60', 10) || 60) * 1000;
+// Délai sans aucun stream en direct, après la fin d'un stream, avant de clore l'évènement
+const END_GRACE_MS = Math.max(0, Number.parseFloat(process.env.END_GRACE_MINUTES ?? '10') || 0) * 60_000;
+// Pause après un quota YouTube épuisé
+const QUOTA_BACKOFF_MS = 15 * 60_000;
+// Au-delà, une clôture est « tardive » : les vues relevées ne sont plus celles de la fin du direct
+const LATE_END_MS = 2 * 3600_000;
+const MAX_HISTORY_MINUTES = Number.parseInt(process.env.MAX_HISTORY_MINUTES || '10080', 10) || 10080;
+// Relecture manuelle des vues : au plus une toutes les 5 minutes par évènement
+const MANUAL_REFRESH_MIN_MS = 5 * 60_000;
 
-function b64url(input) {
-  return Buffer.from(input).toString('base64').replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
+// --- Auth ---
+const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.AUTH_SECRET) console.warn('AUTH_SECRET absent : clé temporaire, les sessions seront perdues au redémarrage.');
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const CLIENT_PASSWORD = process.env.CLIENT_PASSWORD || '';
+if (!ADMIN_PASSWORD) console.warn('ADMIN_PASSWORD absent : connexion administrateur désactivée.');
+if (!CLIENT_PASSWORD) console.warn('CLIENT_PASSWORD absent : connexion client désactivée.');
+
+const b64url = (input) => Buffer.from(input).toString('base64url');
+const sign = (payload) => b64url(crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest());
+
+// Comparaison en temps constant (évite de deviner un secret caractère par caractère)
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
-function b64urlJson(obj) { return b64url(JSON.stringify(obj)); }
 
 function createToken(payload, ttlSec = 60 * 60 * 24 * 60) {
   const now = Math.floor(Date.now() / 1000);
-  const exp = now + Math.max(1, parseInt(ttlSec));
-  const jti = genId();
-  const body = { ...payload, exp, iat: now, jti };
-  const p = b64urlJson(body);
-  const sig = b64url(crypto.createHmac('sha256', AUTH_SECRET).update(p).digest());
-  return `${p}.${sig}`;
+  const body = { ...payload, exp: now + Math.max(1, Number.parseInt(ttlSec, 10)), iat: now, jti: genId() };
+  const p = b64url(JSON.stringify(body));
+  return `${p}.${sign(p)}`;
 }
 
 function verifyToken(token) {
   if (!token || typeof token !== 'string' || !token.includes('.')) return null;
-  const [p, sig] = token.split('.')
-  const wanted = b64url(crypto.createHmac('sha256', AUTH_SECRET).update(p).digest());
-  if (sig !== wanted) return null;
+  const [p, sig] = token.split('.');
+  if (!safeEqual(sig, sign(p))) return null;
   let payload;
-  try { payload = JSON.parse(Buffer.from(p.replace(/-/g,'+').replace(/_/g,'/'), 'base64').toString('utf8')); }
-  catch { return null; }
-  const now = Math.floor(Date.now() / 1000);
-  if (!payload?.exp || payload.exp < now) return null;
+  try { payload = JSON.parse(Buffer.from(p, 'base64url').toString('utf8')); } catch { return null; }
+  if (!payload?.exp || payload.exp < Math.floor(Date.now() / 1000)) return null;
   return payload;
 }
 
 function isSafeRedirect(redirect) {
-  if (!redirect || typeof redirect !== 'string') return false;
-  // Autoriser uniquement des chemins internes
-  if (!redirect.startsWith('/')) return false;
-  // Interdire les schémas externes
-  if (/^\w+:\/\//.test(redirect)) return false;
-  return true;
+  // Chemins internes uniquement : "/x", jamais "//domaine" ni "/\domaine"
+  return typeof redirect === 'string' && /^\/(?![/\\])/.test(redirect);
 }
 
 function getCookie(req, name) {
-  const raw = req.headers.cookie || '';
-  for (const part of raw.split(';')) {
-    const [k, v] = part.split('=').map(s => s && s.trim());
-    if (k === name) return decodeURIComponent(v || '');
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0 && part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
   }
   return '';
 }
 
-function setAuthCookie(res, token, req) {
-  // Paramètres de cookie prudents et compatibles HTTPS derrière proxy
-  const viaHttps = (req?.secure) || (req?.headers?.['x-forwarded-proto'] === 'https');
-  const maxAgeSec = 60 * 60 * 24 * 60; // 60 jours
-  res.cookie('auth', token, {
-    httpOnly: true,
-    secure: !!viaHttps,
-    sameSite: 'lax',
-    maxAge: maxAgeSec * 1000,
-    path: '/',
-  });
+function cookieOptions(req, maxAgeMs) {
+  const viaHttps = req?.secure || req?.headers?.['x-forwarded-proto'] === 'https';
+  return { httpOnly: true, secure: !!viaHttps, sameSite: 'lax', maxAge: maxAgeMs, path: '/' };
 }
+const setAuthCookie = (res, token, req) => res.cookie('auth', token, cookieOptions(req, 60 * 60 * 24 * 60 * 1000));
+const clearAuthCookie = (res, req) => res.cookie('auth', '', cookieOptions(req, 0));
 
-function clearAuthCookie(res, req) {
-  const viaHttps = (req?.secure) || (req?.headers?.['x-forwarded-proto'] === 'https');
-  res.cookie('auth', '', {
-    httpOnly: true,
-    secure: !!viaHttps,
-    sameSite: 'lax',
-    maxAge: 0,
-    path: '/',
-  });
-}
-
+// aud 'admin' : administrateur seulement. Sans aud : client ou administrateur.
 function requireAuth(aud) {
   return (req, res, next) => {
-    const token = getCookie(req, 'auth');
-    const payload = verifyToken(token);
+    const payload = verifyToken(getCookie(req, 'auth'));
     if (!payload || (aud && payload.aud !== aud)) return res.status(401).json({ ok: false });
     req.user = payload;
     next();
   };
 }
+const requireLogin = requireAuth();
+const requireAdmin = requireAuth('admin');
 
 // --- Auth routes ---
 app.get('/auth/check', (req, res) => {
   const aud = (req.query.aud || 'admin').toString();
-  const token = getCookie(req, 'auth');
-  const payload = verifyToken(token);
+  const payload = verifyToken(getCookie(req, 'auth'));
   if (!payload || (aud && payload.aud !== aud)) return res.status(401).json({ ok: false });
   res.json({ ok: true, aud: payload.aud });
 });
 
 app.post('/auth/login', limiterLogin, (req, res) => {
   const { password, aud: requestedAud } = req.body || {};
-  let aud;
-  if (requestedAud === 'client') {
-    // Connexion client : vérifie uniquement le mot de passe client
-    if (CLIENT_PASSWORD && password === CLIENT_PASSWORD) aud = 'client';
-    else return res.status(401).json({ ok: false });
-  } else {
-    // Connexion admin (par défaut) : vérifie uniquement le mot de passe admin
-    if (ADMIN_PASSWORD && password === ADMIN_PASSWORD) aud = 'admin';
-    else return res.status(401).json({ ok: false });
+  const aud = requestedAud === 'client' ? 'client' : 'admin';
+  const expected = aud === 'client' ? CLIENT_PASSWORD : ADMIN_PASSWORD;
+  if (!expected || typeof password !== 'string' || !safeEqual(password, expected)) {
+    return res.status(401).json({ ok: false });
   }
-  const token = createToken({ aud });
-  setAuthCookie(res, token, req);
+  setAuthCookie(res, createToken({ aud }), req);
   res.json({ ok: true, aud });
 });
 
@@ -138,85 +141,60 @@ app.post('/auth/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-// Redemption route: GET /auth/magic?token=...&redirect=/...
+// Rédemption : GET /auth/magic?token=...&redirect=/...
 app.get('/auth/magic', (req, res) => {
   const { token, redirect } = req.query;
   const payload = verifyToken(token);
   if (!payload) return res.status(401).json({ ok: false, error: 'invalid' });
-  const aud = payload.aud || 'admin';
+  const aud = payload.aud === 'client' ? 'client' : 'admin';
   const red = isSafeRedirect(redirect) ? redirect : (aud === 'client' ? '/events' : '/admin');
-  setAuthCookie(res, createToken({ aud }, Math.max(60, payload.exp - Math.floor(Date.now()/1000))), req);
+  setAuthCookie(res, createToken({ aud }, Math.max(60, payload.exp - Math.floor(Date.now() / 1000))), req);
   res.redirect(red);
 });
 
-// Generator route: returns a short alias URL by default
-app.post('/auth/magic', requireAuth('admin'), async (req, res) => {
+// Génération d'un lien court
+app.post('/auth/magic', requireAdmin, async (req, res) => {
   try {
     const { redirect, ttlSec, aud } = req.body || {};
-    const audience = (aud === 'client') ? 'client' : 'admin';
+    const audience = aud === 'client' ? 'client' : 'admin';
     if (!isSafeRedirect(redirect)) return res.status(400).json({ error: 'redirect invalide' });
-    const ttl = Math.max(60, parseInt(ttlSec || 60 * 60 * 24 * 60));
+    const ttl = Math.max(60, Number.parseInt(ttlSec || 60 * 60 * 24 * 60, 10));
     const token = createToken({ aud: audience }, ttl);
     const id = genId();
-    const exp = Date.now() + ttl * 1000;
     await pool.query(
       'INSERT INTO magic_links (id, token, aud, redirect, exp) VALUES ($1,$2,$3,$4,$5)',
-      [id, token, audience, redirect, exp]
+      [id, token, audience, redirect, Date.now() + ttl * 1000]
     );
-    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http');
+    const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
     const host = req.get('host') || (process.env.FRONTEND_PUBLIC_URL ? new URL(process.env.FRONTEND_PUBLIC_URL).host : 'localhost');
-    const base = `${proto}://${host}`.replace(/\/+$/, '');
-    res.json({ url: `${base}/m/${id}` });
+    res.json({ url: `${proto}://${host}/m/${id}` });
   } catch (e) {
-    console.error('magic link generation error:', e);
+    console.error('Génération du lien magique :', e);
     res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
-// Short alias redemption: GET /m/:id
+// Rédemption d'un lien court : GET /m/:id
 app.get('/m/:id', async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      'SELECT * FROM magic_links WHERE id=$1',
-      [req.params.id]
-    );
-    const rec = rows[0];
+    const { rows: [rec] } = await pool.query('SELECT * FROM magic_links WHERE id=$1', [req.params.id]);
     if (!rec) return res.status(404).send('Lien invalide');
-    if (rec.exp < Date.now()) {
+    if (Number(rec.exp) < Date.now()) {
       await pool.query('DELETE FROM magic_links WHERE id=$1', [req.params.id]);
       return res.status(410).send('Lien expiré');
     }
     const payload = verifyToken(rec.token);
     if (!payload) return res.status(401).send('Token invalide');
-    const aud = payload.aud || rec.aud || 'admin';
-    const remaining = Math.floor((rec.exp - Date.now()) / 1000);
-    setAuthCookie(res, createToken({ aud }, remaining), req);
-    const red = isSafeRedirect(rec.redirect) ? rec.redirect : (aud === 'client' ? '/events' : '/admin');
-    res.redirect(red);
+    const aud = payload.aud === 'client' ? 'client' : 'admin';
+    setAuthCookie(res, createToken({ aud }, Math.floor((Number(rec.exp) - Date.now()) / 1000)), req);
+    res.redirect(isSafeRedirect(rec.redirect) ? rec.redirect : (aud === 'client' ? '/events' : '/admin'));
   } catch (e) {
-    console.error('magic link redemption error:', e);
+    console.error('Rédemption du lien magique :', e);
     res.status(500).send('Erreur serveur');
   }
 });
 
-async function init() {
-  await migrate();
-  // Charger les évènements existants (exclure ceux supprimés)
-  const { rows: evs } = await pool.query("SELECT * FROM events WHERE COALESCE(is_deleted, FALSE) = FALSE");
-  for (const ev of evs) {
-    ev.streams = (await pool.query('SELECT * FROM streams WHERE event_id=$1', [ev.id])).rows;
-    // Initialiser les propriétés par défaut si elles n'existent pas
-    ev.is_paused = ev.is_paused || false;
-    for (const stream of ev.streams) {
-      stream.is_favorite = stream.is_favorite || false;
-      stream.failure_count = stream.failure_count || 0;
-      stream.is_disabled = stream.is_disabled || false;
-    }
-    events.set(ev.id, { ...ev, state: { total: 0, streams: {} } });
-    startPolling(ev.id);
-  }
-  if (process.env.SEED_ON_START === 'true') await seed();
-}
+// --- Suivi des directs ---
 
 function getEvent(id) {
   const ev = events.get(id);
@@ -224,459 +202,690 @@ function getEvent(id) {
   return ev;
 }
 
-function startPolling(eventId) {
-  const ev = getEvent(eventId);
-  async function poll() {
-    // Vérifier si l'événement est en pause
-    if (ev.is_paused) return;
-    
-    if (!ev.streams.length) return;
-    
-    // Filtrer les streams non désactivés
-    const activeStreams = ev.streams.filter(s => !s.is_disabled);
-    if (!activeStreams.length) return;
-    
-    const ids = activeStreams.map(s => s.video_id);
-    const chunks = [];
-    while (ids.length) chunks.push(ids.splice(0, 50));
-    let total = 0;
-    const now = new Date();
-    const streamStates = {};
-    
-    for (const chunk of chunks) {
-      const url = `https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails&id=${chunk.join(',')}&key=${process.env.YT_API_KEY}`;
-      let data;
-      try {
-        const res = await fetch(url, { timeout: 10000 });
-        data = await res.json();
-      } catch (e) {
-        console.error('Erreur YouTube', e);
-        // Incrémenter le compteur d'échecs pour tous les streams de ce chunk
-        for (const videoId of chunk) {
-          const stream = activeStreams.find(s => s.video_id === videoId);
-          if (stream) {
-            await handleStreamFailure(stream, ev.id);
-          }
-        }
-        continue;
-      }
-      
-      // Traiter les réponses réussies
-      for (const item of data.items || []) {
-        const id = item.id;
-        const stream = activeStreams.find(s => s.video_id === id);
-        if (!stream) continue;
-        
-        const viewers = item.liveStreamingDetails?.concurrentViewers ? parseInt(item.liveStreamingDetails.concurrentViewers) : 0;
-        const online = !!item.liveStreamingDetails?.concurrentViewers;
-        
-        // Réinitialiser le compteur d'échecs en cas de succès
-        if (stream.failure_count > 0) {
-          await pool.query('UPDATE streams SET failure_count = 0, last_failure_at = NULL WHERE id = $1', [stream.id]);
-          stream.failure_count = 0;
-          stream.last_failure_at = null;
-        }
-        
-        streamStates[stream.id] = { 
-          id: stream.id, 
-          label: stream.label, 
-          current: viewers, 
-          online,
-          is_favorite: stream.is_favorite || false
-        };
-        total += viewers;
-        await pool.query('INSERT INTO stream_samples(event_id, stream_id, ts, concurrent_viewers) VALUES($1,$2,$3,$4)', [ev.id, stream.id, now, viewers]);
-      }
-      
-      // Gérer les streams qui n'ont pas de réponse (potentiellement en échec)
-      for (const videoId of chunk) {
-        const stream = activeStreams.find(s => s.video_id === videoId);
-        if (stream && !data.items?.find(item => item.id === videoId)) {
-          await handleStreamFailure(stream, ev.id);
-        }
-      }
-    }
-    
-    ev.state = { total, streams: streamStates };
-    await pool.query('INSERT INTO samples(event_id, ts, total) VALUES($1,$2,$3)', [ev.id, now, total]);
-    // Notifier SSE
-    const payload = JSON.stringify({ type: 'tick', data: { ts: now, total, streams: Object.values(streamStates) } });
-    const set = clients.get(ev.id) || new Set();
-    for (const res of set) res.write(`data: ${payload}\n\n`);
-  }
-  poll();
-  ev.timer && clearInterval(ev.timer);
-  ev.timer = setInterval(poll, ev.poll_interval_ms);
+function broadcast(ev, message) {
+  const set = clients.get(ev.id);
+  if (!set?.size) return;
+  const data = `data: ${JSON.stringify(message)}\n\n`;
+  for (const res of set) res.write(data);
 }
 
-// Fonction pour gérer les échecs de stream
-async function handleStreamFailure(stream, eventId) {
-  const newFailureCount = (stream.failure_count || 0) + 1;
+function publicEvent(ev) {
+  return {
+    id: ev.id,
+    name: ev.name,
+    pollIntervalSec: ev.poll_interval_ms / 1000,
+    is_paused: !!ev.is_paused,
+    status: ev.status,
+    startedAt: ev.started_at,
+    endedAt: ev.ended_at,
+    peak: ev.peak_total ?? null,
+    peakAt: ev.peak_at ?? null,
+    avg: ev.avg_total ?? null,
+    scheduledStartAt: ev.started_at ? null : ev.scheduledStartAt ?? null,
+    streamCount: ev.streams.length,
+    total: ev.state.total,
+    quotaPausedUntil: ev.quotaPausedUntil ? new Date(ev.quotaPausedUntil) : null,
+  };
+}
+
+function schedulePoll(ev, delayMs) {
+  clearTimeout(ev.timer);
+  ev.timer = setTimeout(() => runPoll(ev), delayMs);
+  ev.timer.unref?.();
+}
+
+function stopPolling(ev) {
+  clearTimeout(ev.timer);
+  ev.timer = null;
+}
+
+// Un seul relevé à la fois par évènement : le suivant est programmé à la fin du précédent
+async function runPoll(ev) {
+  if (events.get(ev.id) !== ev || ev.status === 'ended') return;
+  let next = ev.poll_interval_ms;
+  try {
+    next = await pollOnce(ev);
+  } catch (e) {
+    console.error(`Relevé de ${ev.name} :`, e.message);
+  }
+  if (events.get(ev.id) === ev && ev.status !== 'ended') schedulePoll(ev, next);
+}
+
+function startPolling(ev) {
+  if (ev.status === 'ended') return;
+  schedulePoll(ev, 0);
+}
+
+// Un relevé : renvoie le délai avant le suivant
+async function pollOnce(ev) {
+  if (ev.is_paused) return ev.poll_interval_ms;
+  if (ev.quotaPausedUntil && Date.now() < ev.quotaPausedUntil) return ev.quotaPausedUntil - Date.now();
+  ev.quotaPausedUntil = null;
+
+  // Un stream terminé sur YouTube n'a plus de spectateurs en direct : inutile de le relire
+  const active = ev.streams.filter(s => !s.is_disabled && !s.is_paused && !s.actual_end_at);
   const now = new Date();
-  
-  if (newFailureCount >= 3) {
-    // Désactiver le stream après 3 échecs
-    await pool.query('UPDATE streams SET failure_count = $1, last_failure_at = $2, is_disabled = TRUE WHERE id = $3', 
-      [newFailureCount, now, stream.id]);
-    stream.failure_count = newFailureCount;
-    stream.last_failure_at = now;
-    stream.is_disabled = true;
-    console.log(`Stream ${stream.label} (${stream.video_id}) désactivé après 3 échecs`);
-  } else {
-    // Incrémenter le compteur d'échecs
-    await pool.query('UPDATE streams SET failure_count = $1, last_failure_at = $2 WHERE id = $3', 
-      [newFailureCount, now, stream.id]);
-    stream.failure_count = newFailureCount;
-    stream.last_failure_at = now;
-    console.log(`Échec ${newFailureCount}/3 pour le stream ${stream.label} (${stream.video_id})`);
+  let videos = new Map();
+  if (active.length) {
+    try {
+      videos = await fetchVideos(active.map(s => s.video_id));
+    } catch (e) {
+      if (e instanceof YoutubeError && e.kind === 'quota') {
+        ev.quotaPausedUntil = Date.now() + QUOTA_BACKOFF_MS;
+        console.error(`${e.message} : suivi de ${ev.name} en pause 15 min`);
+        broadcast(ev, { type: 'status', data: publicEvent(ev) });
+        return QUOTA_BACKOFF_MS;
+      }
+      // Panne réseau ou YouTube : ce n'est pas la faute des streams, on ne les désactive pas
+      console.error(`Relevé de ${ev.name} : ${e.message}`);
+      return ev.poll_interval_ms;
+    }
+  }
+
+  const streamStates = {};
+  const samples = [];
+  const stats = [];
+  let total = 0;
+  for (const stream of active) {
+    const video = videos.get(stream.video_id);
+    if (!video) {
+      // Absente d'une réponse valide : vidéo supprimée, privée ou mauvais ID
+      await handleStreamFailure(stream);
+      // Disparition passagère pendant le direct : dernière valeur gardée quelques relevés
+      const held = liveValue(stream, null);
+      if (held.online && !stream.is_disabled) {
+        streamStates[stream.id] = streamState(stream, held);
+        total += held.viewers;
+        samples.push({ streamId: stream.id, viewers: held.viewers });
+        ev.lastOnlineAt = now.getTime();
+      }
+      continue;
+    }
+    if (stream.failure_count > 0) {
+      stream.failure_count = 0;
+      stream.last_failure_at = null;
+      await pool.query('UPDATE streams SET failure_count = 0, last_failure_at = NULL WHERE id = $1', [stream.id]);
+    }
+    await syncVideoInfo(stream, video);
+
+    stream.scheduled_start_at = video.scheduledStartAt;
+    stream.lastStats = { viewCount: video.viewCount, likeCount: video.likeCount, commentCount: video.commentCount };
+    const value = liveValue(stream, video);
+    if (value.online) ev.lastOnlineAt = now.getTime();
+    streamStates[stream.id] = streamState(stream, value, !!video.actualEndAt);
+    total += value.viewers;
+    samples.push({ streamId: stream.id, viewers: value.viewers });
+    if (video.viewCount !== null) {
+      stats.push({ streamId: stream.id, ts: now, ...stream.lastStats });
+    }
+  }
+  // Les streams déjà terminés restent visibles, à 0
+  for (const stream of ev.streams) {
+    if (!streamStates[stream.id] && stream.actual_end_at) {
+      streamStates[stream.id] = streamState(stream, { viewers: 0, online: false, estimated: false }, true);
+    }
+  }
+
+  const anyOnline = Object.values(streamStates).some(s => s.online);
+  // Début : dès qu'un stream est en direct ou que YouTube indique qu'il a commencé (ancien direct déjà fini)
+  if (!ev.started_at && (anyOnline || ev.streams.some(s => s.actual_start_at))) {
+    const starts = ev.streams.map(s => s.actual_start_at).filter(Boolean).map(d => new Date(d).getTime());
+    ev.started_at = new Date(starts.length ? Math.min(...starts) : now.getTime());
+    await pool.query('UPDATE events SET started_at = $1 WHERE id = $2', [ev.started_at, ev.id]);
+  }
+
+  // On enregistre pendant le direct, plus le retour à 0 ; rien avant ni après (économie de place)
+  if (anyOnline || ev.state.total > 0) {
+    await saveSamples(ev, now, total, samples);
+    // Vues pendant le direct : un relevé par heure suffit pour l'historique
+    if (stats.length && (!ev.lastStatsAt || now - ev.lastStatsAt >= 3600_000)) {
+      await insertVideoStats(pool, stats);
+      ev.lastStatsAt = now;
+    }
+  }
+
+  ev.state = { total, streams: streamStates };
+  broadcast(ev, { type: 'tick', data: { ts: now, total, streams: Object.values(streamStates) } });
+
+  if (shouldEnd(ev, now.getTime())) {
+    await endEvent(ev, 'auto');
+    return ev.poll_interval_ms;
+  }
+  if (anyOnline || ev.started_at) {
+    ev.scheduledStartAt = null;
+    return ev.poll_interval_ms;
+  }
+  // En attente du direct : rythme selon l'heure programmée sur YouTube
+  const scheduled = scheduledStart(active);
+  const at = scheduled === null ? null : new Date(scheduled);
+  if (String(at) !== String(ev.scheduledStartAt ?? null)) {
+    ev.scheduledStartAt = at;
+    broadcast(ev, { type: 'status', data: publicEvent(ev) });
+  }
+  return idleDelayMs(scheduled, { now: now.getTime(), pollMs: ev.poll_interval_ms, idleMs: IDLE_POLL_MS });
+}
+
+// État d'un stream envoyé aux écrans : spectateurs, état, j'aime, commentaires et vues
+function streamState(stream, value, ended = false) {
+  const st = stream.lastStats || {};
+  return {
+    id: stream.id,
+    label: stream.custom_title || stream.label,
+    current: value.viewers,
+    online: value.online,
+    estimated: value.estimated,
+    ended,
+    is_favorite: !!stream.is_favorite,
+    likes: st.likeCount ?? null,
+    comments: st.commentCount ?? null,
+    views: st.viewCount ?? null,
+  };
+}
+
+async function saveSamples(ev, ts, total, samples) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (samples.length) {
+      await client.query(
+        `INSERT INTO stream_samples(event_id, stream_id, ts, concurrent_viewers)
+         SELECT $1, sid, $2, v FROM UNNEST($3::text[], $4::int[]) AS t(sid, v)`,
+        [ev.id, ts, samples.map(s => s.streamId), samples.map(s => s.viewers)]
+      );
+    }
+    await client.query('INSERT INTO samples(event_id, ts, total) VALUES($1,$2,$3)', [ev.id, ts, total]);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Titre, chaîne et heures réelles : écrits en base seulement quand ils changent
+async function syncVideoInfo(stream, video) {
+  const changes = {};
+  if (video.title && video.title !== stream.yt_title) changes.yt_title = video.title;
+  if (video.channelTitle && video.channelTitle !== stream.channel_title) changes.channel_title = video.channelTitle;
+  if (video.actualStartAt && !stream.actual_start_at) changes.actual_start_at = video.actualStartAt;
+  if (video.actualEndAt && !stream.actual_end_at) changes.actual_end_at = video.actualEndAt;
+  const keys = Object.keys(changes);
+  if (!keys.length) return;
+  Object.assign(stream, changes);
+  await pool.query(
+    `UPDATE streams SET ${keys.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${keys.length + 1}`,
+    [...keys.map(k => changes[k]), stream.id]
+  );
+}
+
+// Fin automatique : direct fini sur YouTube et plus aucun stream en direct depuis END_GRACE_MS
+function shouldEnd(ev, now) {
+  if (!ev.started_at || !ev.streams.length) return false;
+  // Fini sur YouTube, ou plus aucune vidéo lisible (toutes supprimées ou privées)
+  const finished = ev.streams.some(s => s.actual_end_at) || ev.streams.every(s => s.is_disabled);
+  if (!finished) return false;
+  if (Object.values(ev.state.streams).some(s => s.online)) return false;
+  const lastOnline = ev.lastOnlineAt ?? new Date(ev.started_at).getTime();
+  return now - lastOnline >= END_GRACE_MS;
+}
+
+// Clôt le direct : arrêt du suivi, résumé figé, premier relevé des vues
+async function endEvent(ev, reason) {
+  stopPolling(ev);
+  const ends = ev.streams.map(s => s.actual_end_at).filter(Boolean).map(d => new Date(d).getTime());
+  let endedAt;
+  if (ends.length) endedAt = new Date(Math.max(...ends));
+  else {
+    // Pas d'heure de fin YouTube : dernier relevé avec des spectateurs, sinon maintenant
+    const { rows: [last] } = await pool.query(
+      'SELECT MAX(ts) AS ts FROM samples WHERE event_id = $1 AND total > 0', [ev.id]);
+    endedAt = new Date(last?.ts ?? Date.now());
+  }
+  const startedAt = ev.started_at || ev.created_at || endedAt;
+  const summary = await computeSummary(pool, ev.id, startedAt, endedAt);
+  ev.status = 'ended';
+  ev.ended_at = endedAt;
+  ev.peak_total = summary.peak;
+  ev.peak_at = summary.peakAt;
+  ev.avg_total = summary.avg;
+  await pool.query(
+    `UPDATE events SET status = 'ended', ended_at = $1, peak_total = $2, peak_at = $3, avg_total = $4,
+       started_at = COALESCE(started_at, $5)
+     WHERE id = $6`,
+    [endedAt, summary.peak, summary.peakAt, summary.avg, startedAt, ev.id]
+  );
+  // Vues à la fin du direct : le dernier relevé du direct, daté de la fin, sert de point de départ.
+  // Clôture bien après la fin (ancien direct) : les vues d'aujourd'hui ne sont pas celles de la fin,
+  // on les enregistre à leur vraie date et la valeur de fin reste inconnue.
+  const late = Date.now() - endedAt.getTime() > LATE_END_MS;
+  const statsAt = late ? new Date() : endedAt;
+  const stats = ev.streams.filter(s => s.lastStats?.viewCount != null)
+    .map(s => ({ streamId: s.id, ts: statsAt, ...s.lastStats }));
+  if (stats.length) await insertVideoStats(pool, stats);
+  else refreshEventStats(pool, ev.id).catch(e => console.error('Relevé de fin :', e.message));
+  console.log(`Évènement ${ev.name} terminé (${reason}) : pic ${summary.peak}, moyenne ${summary.avg}`);
+  broadcast(ev, { type: 'ended', data: publicEvent(ev) });
+}
+
+async function handleStreamFailure(stream) {
+  stream.failure_count = (stream.failure_count || 0) + 1;
+  stream.last_failure_at = new Date();
+  // Désactivé après 3 réponses où la vidéo est introuvable
+  stream.is_disabled = stream.failure_count >= 3;
+  await pool.query(
+    'UPDATE streams SET failure_count = $1, last_failure_at = $2, is_disabled = $3 WHERE id = $4',
+    [stream.failure_count, stream.last_failure_at, stream.is_disabled, stream.id]
+  );
+  if (stream.is_disabled) console.log(`Stream ${stream.label} (${stream.video_id}) désactivé : vidéo introuvable`);
+}
+
+async function loadEvents({ poll = true } = {}) {
+  const { rows: evs } = await pool.query('SELECT * FROM events WHERE COALESCE(is_deleted, FALSE) = FALSE');
+  const { rows: streams } = await pool.query(
+    'SELECT s.* FROM streams s JOIN events e ON e.id = s.event_id WHERE COALESCE(e.is_deleted, FALSE) = FALSE ORDER BY s.created_at'
+  );
+  for (const ev of evs) {
+    ev.streams = streams.filter(s => s.event_id === ev.id);
+    ev.is_paused = !!ev.is_paused;
+    ev.state = { total: 0, streams: {} };
+    events.set(ev.id, ev);
+    if (poll) startPolling(ev);
   }
 }
 
 async function seed() {
   if (events.size) return;
   const id = genId();
-  const poll = parseInt(process.env.POLL_INTERVAL_DEFAULT || '5') * 1000;
+  const poll = Math.max(MIN_POLL_SEC, Number.parseInt(process.env.POLL_INTERVAL_DEFAULT || '10', 10)) * 1000;
   await pool.query('INSERT INTO events(id,name,poll_interval_ms) VALUES($1,$2,$3)', [id, 'Démo', poll]);
-  const ev = { id, name: 'Démo', poll_interval_ms: poll, streams: [], state: { total: 0, streams: {} } };
+  const ev = { id, name: 'Démo', poll_interval_ms: poll, status: 'live', streams: [], state: { total: 0, streams: {} } };
   events.set(id, ev);
-  startPolling(id);
+  startPolling(ev);
 }
 
-// Routes API
+// Envoie une erreur 404 si l'évènement n'existe pas
+function withEvent(handler) {
+  return async (req, res) => {
+    let ev;
+    try { ev = getEvent(req.params.id); } catch { return res.status(404).json({ error: 'introuvable' }); }
+    try {
+      await handler(req, res, ev);
+    } catch (e) {
+      console.error(`${req.method} ${req.path} :`, e);
+      if (!res.headersSent) res.status(500).json({ error: 'Erreur serveur' });
+    }
+  };
+}
+
+const parsePollSec = (value, fallbackSec) =>
+  Math.max(MIN_POLL_SEC, Number.parseInt(value, 10) || fallbackSec) * 1000;
+
+// Plage de temps demandée : ?from=&to= (ISO) ou ?minutes= ; par défaut la durée du direct
+function timeRange(req, ev) {
+  const parse = (v) => { const d = v ? new Date(String(v)) : null; return d && !Number.isNaN(d.getTime()) ? d : null; };
+  const from = parse(req.query.from);
+  const to = parse(req.query.to);
+  if (from || to) return { from: from || new Date(0), to: to || new Date() };
+  if (req.query.minutes) {
+    const minutes = Math.max(1, Math.min(MAX_HISTORY_MINUTES, Number.parseInt(req.query.minutes, 10) || 60));
+    return { from: new Date(Date.now() - minutes * 60_000), to: new Date() };
+  }
+  // Par défaut : tout le direct (depuis son début réel), sinon la dernière heure
+  if (ev.status === 'ended') return { from: ev.started_at || ev.created_at || new Date(0), to: ev.ended_at || new Date() };
+  if (ev.started_at) return { from: ev.started_at, to: new Date() };
+  return { from: new Date(Date.now() - 60 * 60_000), to: new Date() };
+}
+
+// --- Routes ---
 app.get('/health', (req, res) => res.json({ ok: true }));
 
-app.post('/events', requireAuth('admin'), limiterWrites, async (req, res) => {
-  const { name, pollIntervalSec } = req.body;
-  const poll = Math.max(2, parseInt(pollIntervalSec || process.env.POLL_INTERVAL_DEFAULT)) * 1000;
-  const id = genId();
-  await pool.query('INSERT INTO events(id,name,poll_interval_ms) VALUES($1,$2,$3)', [id, name, poll]);
-  const ev = { id, name, poll_interval_ms: poll, streams: [], state: { total: 0, streams: {} } };
-  events.set(id, ev);
-  startPolling(id);
-  res.json({ id: ev.id, name: ev.name, pollIntervalSec: ev.poll_interval_ms / 1000, streams: ev.streams, state: ev.state });
-});
-
-app.get('/events', (req, res) => {
-  res.json(Array.from(events.values()).map(e => ({ id: e.id, name: e.name, pollIntervalSec: e.poll_interval_ms / 1000, is_paused: !!e.is_paused })));
-});
-
-app.get('/events/:id', (req, res) => {
+app.post('/events', requireAdmin, limiterWrites, async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'nom requis' });
+  const poll = parsePollSec(req.body?.pollIntervalSec, Number.parseInt(process.env.POLL_INTERVAL_DEFAULT || '10', 10));
   try {
-    const ev = getEvent(req.params.id);
-    res.json({ id: ev.id, name: ev.name, pollIntervalSec: ev.poll_interval_ms / 1000, streams: ev.streams, state: ev.state, is_paused: !!ev.is_paused });
-  } catch {
-    res.status(404).end();
-  }
-});
-
-// Mettre à jour un événement (nom + intervalle de polling)
-app.put('/events/:id', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    const { name, pollIntervalSec } = req.body || {};
-    const newName = (name || ev.name).toString();
-    const intervalMs = Math.max(2, parseInt(pollIntervalSec || ev.poll_interval_ms / 1000)) * 1000;
-    await pool.query('UPDATE events SET name=$1, poll_interval_ms=$2 WHERE id=$3', [newName, intervalMs, ev.id]);
-    ev.name = newName;
-    ev.poll_interval_ms = intervalMs;
-    // redémarrer le polling avec le nouvel intervalle
-    if (ev.timer) clearInterval(ev.timer);
-    startPolling(ev.id);
-    res.json({ id: ev.id, name: ev.name, pollIntervalSec: ev.poll_interval_ms / 1000 });
-  } catch {
-    res.status(404).end();
-  }
-});
-
-// Suppression (soft-delete) d'un évènement
-app.delete('/events/:id', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE events SET is_deleted=TRUE, deleted_at=NOW() WHERE id=$1', [ev.id]);
-    // arrêter le polling et fermer les clients SSE
-    if (ev.timer) clearInterval(ev.timer);
-    const set = clients.get(ev.id);
-    if (set) {
-      for (const resSse of set) {
-        try { resSse.end(); } catch {}
-      }
-      clients.delete(ev.id);
-    }
-    events.delete(ev.id);
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
-
-app.post('/events/:id/streams', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    const { label, urlOrId, customTitle, customInterval } = req.body;
-    const videoId = extractVideoId(urlOrId);
-    if (!videoId) return res.status(400).json({ error: 'id invalide' });
-    const id = genId();
-    const intervalSec = customInterval ? Math.max(2, Math.min(300, parseInt(customInterval))) : null;
-    // Générer automatiquement le label si vide
-    const finalLabel = label && label.trim() ? label : generateAutoLabel(urlOrId);
-    await pool.query('INSERT INTO streams(id,event_id,label,video_id,custom_title,custom_interval_sec) VALUES($1,$2,$3,$4,$5,$6)', [id, ev.id, finalLabel, videoId, customTitle || null, intervalSec]);
-    const stream = { id, event_id: ev.id, label: finalLabel, video_id: videoId, custom_title: customTitle || null, custom_interval_sec: intervalSec };
-    ev.streams.push(stream);
-    res.json(stream);
-  } catch {
-    res.status(404).end();
-  }
-});
-
-app.delete('/events/:id/streams/:sid', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('DELETE FROM streams WHERE id=$1 AND event_id=$2', [req.params.sid, ev.id]);
-    ev.streams = ev.streams.filter(s => s.id !== req.params.sid);
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
-
-app.get('/events/:id/now', (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    res.json({ total: ev.state.total, streams: Object.values(ev.state.streams) });
-  } catch {
-    res.status(404).end();
-  }
-});
-
-// Endpoint pour récupérer le titre YouTube (URL ou ID accepté)
-// Accepte plusieurs formes:
-// - /youtube/title/:input(*)  -> paramètre pouvant contenir des slashes (URL complète encodée ou non)
-// - /youtube/title?input=...  -> via query string (input ou url)
-async function handleYoutubeTitle(req, res) {
-  try {
-    // Lire depuis paramètre ou depuis query
-    let raw = '';
-    if (typeof req.params?.input === 'string') {
-      // Autoriser les URL non encodées (peuvent contenir des '/')
-      try { raw = decodeURIComponent(req.params.input); } catch { raw = req.params.input; }
-    } else if (typeof req.query?.input === 'string') {
-      raw = req.query.input;
-    } else if (typeof req.query?.url === 'string') {
-      raw = req.query.url;
-    }
-    raw = String(raw || '').trim();
-    const videoId = extractVideoId(raw);
-    if (!videoId) return res.status(400).json({ error: 'invalid_video_id', message: 'ID vidéo invalide' });
-    if (!process.env.YT_API_KEY) {
-      return res.status(500).json({ error: 'api_key_missing', message: 'Clé API manquante' });
-    }
-    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${videoId}&key=${process.env.YT_API_KEY}`;
-    let json;
-    try {
-      const yt = await fetch(url, { timeout: 10000 });
-      json = await yt.json();
-    } catch (e) {
-      return res.status(502).json({ error: 'youtube_unreachable', message: 'YouTube inaccessible' });
-    }
-    const title = (json.items && json.items[0] && json.items[0].snippet && json.items[0].snippet.title) || null;
-    if (!title) return res.status(404).json({ error: 'title_not_found', message: 'Titre introuvable' });
-    res.json({ title, videoId });
+    const { rows: [row] } = await pool.query(
+      'INSERT INTO events(id,name,poll_interval_ms) VALUES($1,$2,$3) RETURNING *', [genId(), name, poll]
+    );
+    const ev = { ...row, streams: [], state: { total: 0, streams: {} } };
+    events.set(ev.id, ev);
+    startPolling(ev);
+    res.json({ ...publicEvent(ev), streams: ev.streams, state: ev.state });
   } catch (e) {
-    res.status(500).json({ error: 'internal_error', message: 'Erreur interne' });
+    console.error('Création d\'évènement :', e);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+app.get('/events', requireLogin, (req, res) => {
+  res.json(Array.from(events.values()).map(publicEvent));
+});
+
+app.get('/events/:id', requireLogin, withEvent((req, res, ev) => {
+  res.json({ ...publicEvent(ev), streams: ev.streams.map(({ lastStats, held, ...s }) => s), state: ev.state });
+}));
+
+// Mettre à jour un évènement (nom + intervalle de relevé)
+app.put('/events/:id', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  const name = String(req.body?.name || ev.name).trim() || ev.name;
+  const intervalMs = parsePollSec(req.body?.pollIntervalSec, ev.poll_interval_ms / 1000);
+  await pool.query('UPDATE events SET name=$1, poll_interval_ms=$2 WHERE id=$3', [name, intervalMs, ev.id]);
+  ev.name = name;
+  ev.poll_interval_ms = intervalMs;
+  startPolling(ev);
+  res.json(publicEvent(ev));
+}));
+
+// Suppression (soft-delete) : l'historique reste en base
+app.delete('/events/:id', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  await pool.query('UPDATE events SET is_deleted=TRUE, deleted_at=NOW() WHERE id=$1', [ev.id]);
+  stopPolling(ev);
+  for (const resSse of clients.get(ev.id) || []) {
+    try { resSse.end(); } catch { /* déjà fermé */ }
+  }
+  clients.delete(ev.id);
+  events.delete(ev.id);
+  res.json({ ok: true });
+}));
+
+// Clore le direct à la main (ex. un stream prévu qui ne démarrera jamais)
+app.post('/events/:id/end', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  if (ev.status === 'ended') return res.json(publicEvent(ev));
+  await endEvent(ev, 'manuel');
+  res.json(publicEvent(ev));
+}));
+
+// Rouvrir un évènement clos (erreur de manipulation)
+app.post('/events/:id/reopen', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  await pool.query("UPDATE events SET status = 'live', ended_at = NULL WHERE id = $1", [ev.id]);
+  ev.status = 'live';
+  ev.ended_at = null;
+  ev.lastOnlineAt = Date.now();
+  startPolling(ev);
+  res.json(publicEvent(ev));
+}));
+
+app.post('/events/:id/streams', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  const { label, urlOrId, customTitle, customInterval } = req.body || {};
+  const videoId = extractVideoId(urlOrId);
+  if (!videoId) return res.status(400).json({ error: 'id invalide' });
+  const intervalSec = customInterval ? Math.max(2, Math.min(300, Number.parseInt(customInterval, 10))) : null;
+  const finalLabel = label && label.trim() ? label.trim() : generateAutoLabel(urlOrId);
+  const { rows: [stream] } = await pool.query(
+    `INSERT INTO streams(id,event_id,label,video_id,custom_title,custom_interval_sec)
+     VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [genId(), ev.id, finalLabel, videoId, customTitle || null, intervalSec]
+  );
+  ev.streams.push(stream);
+  // Un nouveau stream sur un évènement en attente : relevé immédiat
+  if (ev.status !== 'ended') startPolling(ev);
+  res.json(stream);
+}));
+
+app.delete('/events/:id/streams/:sid', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  await pool.query('DELETE FROM streams WHERE id=$1 AND event_id=$2', [req.params.sid, ev.id]);
+  ev.streams = ev.streams.filter(s => s.id !== req.params.sid);
+  delete ev.state.streams[req.params.sid];
+  res.json({ ok: true });
+}));
+
+// Lancement précédent (le dernier terminé avant celui-ci), minute par minute depuis son début
+app.get('/events/:id/compare', requireLogin, withEvent(async (req, res, ev) => {
+  const ref = ev.started_at ? new Date(ev.started_at) : new Date();
+  const { rows: [prev] } = await pool.query(
+    `SELECT id, name, started_at, ended_at, peak_total FROM events
+     WHERE id <> $1 AND status = 'ended' AND COALESCE(is_deleted, FALSE) = FALSE
+       AND started_at IS NOT NULL AND started_at < $2 AND peak_total > 0
+     ORDER BY started_at DESC LIMIT 1`,
+    [ev.id, ref]
+  );
+  if (!prev) return res.json({ previous: null, series: [] });
+  const { rows } = await pool.query(
+    `SELECT FLOOR(EXTRACT(EPOCH FROM ts - $2::timestamptz) / 60)::int AS minute, ROUND(AVG(total))::int AS total
+     FROM samples WHERE event_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`,
+    [prev.id, prev.started_at, prev.ended_at ?? new Date()]
+  );
+  res.json({
+    previous: { id: prev.id, name: prev.name, startedAt: prev.started_at, endedAt: prev.ended_at, peak: prev.peak_total },
+    series: rows,
+  });
+}));
+
+app.get('/events/:id/now', requireLogin, withEvent((req, res, ev) => {
+  res.json({ total: ev.state.total, streams: Object.values(ev.state.streams) });
+}));
+
+// Titre YouTube (URL ou ID), pour l'ajout de streams
+async function handleYoutubeTitle(req, res) {
+  let raw = '';
+  if (typeof req.params?.input === 'string') {
+    try { raw = decodeURIComponent(req.params.input); } catch { raw = req.params.input; }
+  } else {
+    raw = String(req.query?.input || req.query?.url || '');
+  }
+  const videoId = extractVideoId(raw.trim());
+  if (!videoId) return res.status(400).json({ error: 'invalid_video_id', message: 'ID vidéo invalide' });
+  try {
+    const video = (await fetchVideos([videoId], 'snippet')).get(videoId);
+    if (!video?.title) return res.status(404).json({ error: 'title_not_found', message: 'Titre introuvable' });
+    res.json({ title: video.title, videoId });
+  } catch (e) {
+    const status = e instanceof YoutubeError && e.kind === 'config' ? 500 : 502;
+    res.status(status).json({ error: 'youtube_error', message: e.message });
   }
 }
+app.get('/youtube/title/:input(*)', requireAdmin, handleYoutubeTitle);
+app.get('/youtube/title', requireAdmin, handleYoutubeTitle);
 
-// Routes compatibles
-app.get('/youtube/title/:input(*)', handleYoutubeTitle);
-app.get('/youtube/title', handleYoutubeTitle);
+app.get('/events/:id/stream', requireLogin, withEvent(async (req, res, ev) => {
+  const { from, to } = timeRange(req, ev);
+  const { rows } = await pool.query(
+    'SELECT ts, total FROM samples WHERE event_id=$1 AND ts BETWEEN $2 AND $3 ORDER BY ts',
+    [ev.id, from, to]
+  );
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(`data: ${JSON.stringify({ type: 'init', data: { state: ev.state, event: publicEvent(ev), history: rows } })}\n\n`);
+  const set = clients.get(ev.id) || new Set();
+  set.add(res);
+  clients.set(ev.id, set);
+  // Commentaire périodique : empêche les proxys de couper une connexion silencieuse
+  const keepAlive = setInterval(() => res.write(': ping\n\n'), 25_000);
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    set.delete(res);
+    if (!set.size) clients.delete(ev.id);
+  });
+}));
 
-app.get('/events/:id/stream', async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    // Fenêtre d'historique configurable via ?minutes
-    const MAX_HISTORY_MINUTES = parseInt(process.env.MAX_HISTORY_MINUTES || '10080'); // 7 jours par défaut
-    const minutesRaw = String(req.query.minutes || '60');
-    const minutesInt = Math.max(1, Math.min(MAX_HISTORY_MINUTES, parseInt(minutesRaw, 10) || 60));
-    // Headers SSE + anti-buffering pour Nginx/Reverse proxies
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    if (typeof res.flushHeaders === 'function') {
-      try { res.flushHeaders(); } catch {}
-    }
-    res.write('\n');
-    const set = clients.get(ev.id) || new Set();
-    set.add(res);
-    clients.set(ev.id, set);
-    req.on('close', () => set.delete(res));
-    // Historique sur la fenêtre demandée
+// Historique JSON : total + (optionnel) par stream. ?minutes= ou ?from=&to=
+app.get('/events/:id/history', requireLogin, withEvent(async (req, res, ev) => {
+  const { from, to } = timeRange(req, ev);
+  const limit = Math.max(1, Math.min(50000, Number.parseInt(req.query.limit || '5000', 10) || 5000));
+  const { rows: history } = await pool.query(
+    'SELECT ts, total FROM samples WHERE event_id=$1 AND ts BETWEEN $2 AND $3 ORDER BY ts LIMIT $4',
+    [ev.id, from, to, limit]
+  );
+  let streams = [];
+  if (String(req.query.streams || '0') === '1') {
+    ({ rows: streams } = await pool.query(
+      `SELECT ts, stream_id, concurrent_viewers FROM stream_samples
+       WHERE event_id=$1 AND ts BETWEEN $2 AND $3 ORDER BY ts LIMIT $4`,
+      [ev.id, from, to, limit]
+    ));
+  }
+  res.json({ history, streams });
+}));
+
+
+// Relevés en CSV : total, un stream (sid) ou tous les streams (allStreams)
+async function samplesCsv(ev, { from, to, sid, allStreams }) {
+  if (sid || allStreams) {
+    const params = [ev.id, from, to];
+    let filter = '';
+    if (sid) { params.push(String(sid)); filter = 'AND ss.stream_id = $4'; }
     const { rows } = await pool.query(
-      `SELECT ts,total FROM samples 
-       WHERE event_id=$1 AND ts > NOW() - INTERVAL '${minutesInt} minutes' 
-       ORDER BY ts`,
-      [ev.id]
+      `SELECT ss.ts, s.label, ss.concurrent_viewers FROM stream_samples ss JOIN streams s ON s.id = ss.stream_id
+       WHERE ss.event_id=$1 AND ss.ts BETWEEN $2 AND $3 ${filter} ORDER BY ss.ts, s.label`, params
     );
-    const payload = JSON.stringify({ type: 'init', data: { state: ev.state, history: rows } });
-    res.write(`data: ${payload}\n\n`);
-  } catch {
-    res.status(404).end();
+    return { filename: `${ev.id}-streams.csv`, csv: toCsv(['horodatage', 'stream', 'spectateurs'], rows.map(r => [r.ts, r.label, r.concurrent_viewers])) };
   }
+  const { rows } = await pool.query(
+    'SELECT ts, total FROM samples WHERE event_id=$1 AND ts BETWEEN $2 AND $3 ORDER BY ts', [ev.id, from, to]
+  );
+  return { filename: `${ev.id}-total.csv`, csv: toCsv(['horodatage', 'spectateurs'], rows.map(r => [r.ts, r.total])) };
+}
+
+function sendCsvFile(res, { filename, csv }) {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(csv);
+}
+
+// ?sid= pour un stream, ?streams=1 pour tous ; plage : ?from=&to= ou ?minutes=, sinon tout le direct
+app.get('/events/:id/history.csv', requireLogin, withEvent(async (req, res, ev) => {
+  sendCsvFile(res, await samplesCsv(ev, { ...timeRange(req, ev), sid: req.query.sid, allStreams: req.query.streams === '1' }));
+}));
+app.get('/events/:id/streams/:sid/history.csv', requireLogin, withEvent(async (req, res, ev) => {
+  sendCsvFile(res, await samplesCsv(ev, { ...timeRange(req, ev), sid: req.params.sid }));
+}));
+app.get('/events/:id/streams/history.csv', requireLogin, withEvent(async (req, res, ev) => {
+  sendCsvFile(res, await samplesCsv(ev, { ...timeRange(req, ev), allStreams: true }));
+}));
+
+// Exports « en tâche » utilisés par le tableau de bord admin : le fichier est prêt tout de suite
+// et gardé 10 minutes en mémoire
+const exportJobs = new Map();
+app.post('/events/:id/export', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  const { type, sid, ...range } = req.body || {};
+  const file = await samplesCsv(ev, { ...timeRange({ query: range }, ev), sid: type === 'stream' ? sid : null, allStreams: type === 'streams' });
+  const jobId = genId();
+  exportJobs.set(jobId, file);
+  setTimeout(() => exportJobs.delete(jobId), 10 * 60_000).unref?.();
+  res.json({ jobId });
+}));
+app.get('/exports/:jobId/status', requireAdmin, (req, res) => {
+  if (!exportJobs.has(req.params.jobId)) return res.status(404).json({ status: 'error' });
+  res.json({ status: 'done', progress: 100 });
+});
+app.get('/exports/:jobId/download', requireAdmin, (req, res) => {
+  const file = exportJobs.get(req.params.jobId);
+  if (!file) return res.status(404).send('Export expiré');
+  sendCsvFile(res, file);
 });
 
-// Historique JSON: total + (optionnel) par stream
-// GET /events/:id/history?minutes=1440&streams=1&limit=5000
-app.get('/events/:id/history', async (req, res) => {
+// --- Historique des lancements ---
+app.get('/history', requireLogin, async (req, res) => {
   try {
-    const ev = getEvent(req.params.id);
-    const MAX_HISTORY_MINUTES = parseInt(process.env.MAX_HISTORY_MINUTES || '10080');
-    const minutesRaw = String(req.query.minutes || '60');
-    const minutesInt = Math.max(1, Math.min(MAX_HISTORY_MINUTES, parseInt(minutesRaw, 10) || 60));
-    const limitInt = Math.max(1, Math.min(50000, parseInt(String(req.query.limit || '5000'), 10) || 5000));
-    const includeStreams = String(req.query.streams || '0') === '1';
-
-    const { rows: history } = await pool.query(
-      `SELECT ts,total FROM samples 
-       WHERE event_id=$1 AND ts > NOW() - INTERVAL '${minutesInt} minutes' 
-       ORDER BY ts 
-       LIMIT ${limitInt}`,
-      [ev.id]
-    );
-
-    let streams = [];
-    if (includeStreams) {
-      const { rows } = await pool.query(
-        `SELECT ts, stream_id, concurrent_viewers 
-         FROM stream_samples 
-         WHERE event_id=$1 AND ts > NOW() - INTERVAL '${minutesInt} minutes' 
-         ORDER BY ts 
-         LIMIT ${limitInt}`,
-        [ev.id]
-      );
-      streams = rows;
-    }
-
-    res.json({ history, streams });
+    res.json(await listHistory(pool));
   } catch (e) {
-    res.status(404).end();
+    console.error('Historique :', e);
+    res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
-// Routes pour contrôler la pause/start
-app.post('/events/:id/pause', requireAuth('admin'), limiterWrites, async (req, res) => {
+app.get('/history.csv', requireLogin, async (req, res) => {
   try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE events SET is_paused = TRUE WHERE id = $1', [ev.id]);
-    ev.is_paused = true;
-    res.json({ ok: true, paused: true });
-  } catch {
-    res.status(404).end();
+    const { launches } = await listHistory(pool);
+    sendCsvFile(res, {
+      filename: 'historique-lancements.csv',
+      csv: toCsv(
+        ['evenement', 'debut', 'fin', 'duree_min', 'pic', 'heure_du_pic', 'moyenne', 'streams', 'vues_rediffusion', 'likes', 'commentaires', 'vues_mises_a_jour'],
+        launches.map(l => [l.name, l.startedAt, l.endedAt, l.durationMin, l.peak, l.peakAt, l.avg,
+          l.streamCount, l.views, l.likes, l.comments, l.statsRefreshedAt])
+      ),
+    });
+  } catch (e) {
+    console.error('Historique CSV :', e);
+    res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
-app.post('/events/:id/start', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE events SET is_paused = FALSE WHERE id = $1', [ev.id]);
-    ev.is_paused = false;
-    res.json({ ok: true, paused: false });
-  } catch {
-    res.status(404).end();
-  }
-});
+app.get('/events/:id/report', requireLogin, withEvent(async (req, res, ev) => {
+  res.json(await getReport(pool, ev.id));
+}));
 
-// Routes pour gérer les favoris
-app.post('/events/:id/streams/:sid/favorite', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    const { is_favorite } = req.body;
-    await pool.query('UPDATE streams SET is_favorite = $1 WHERE id = $2 AND event_id = $3', [is_favorite, req.params.sid, ev.id]);
-    const stream = ev.streams.find(s => s.id === req.params.sid);
-    if (stream) {
-      stream.is_favorite = is_favorite;
+// « Mettre à jour » : relit les vues tout de suite (au plus toutes les 5 minutes)
+app.post('/events/:id/stats/refresh', requireLogin, limiterWrites, withEvent(async (req, res, ev) => {
+  if (ev.status !== 'ended') return res.status(409).json({ error: 'Le direct n\'est pas terminé' });
+  const { rows: [row] } = await pool.query('SELECT stats_refreshed_at FROM events WHERE id = $1', [ev.id]);
+  const last = row?.stats_refreshed_at ? new Date(row.stats_refreshed_at).getTime() : 0;
+  if (Date.now() - last >= MANUAL_REFRESH_MIN_MS) {
+    try {
+      await refreshEventStats(pool, ev.id);
+    } catch (e) {
+      return res.status(502).json({ error: e.message });
     }
-    res.json({ ok: true, is_favorite });
-  } catch {
-    res.status(404).end();
   }
-});
+  res.json(await getReport(pool, ev.id));
+}));
 
-// Route pour réactiver un stream désactivé
-app.post('/events/:id/streams/:sid/reactivate', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE streams SET is_disabled = FALSE, failure_count = 0, last_failure_at = NULL WHERE id = $1 AND event_id = $2', [req.params.sid, ev.id]);
+// Pause / reprise du suivi d'un évènement
+async function setEventPaused(ev, paused) {
+  await pool.query('UPDATE events SET is_paused = $1 WHERE id = $2', [paused, ev.id]);
+  ev.is_paused = paused;
+  if (!paused) startPolling(ev);
+}
+app.post('/events/:id/pause', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  await setEventPaused(ev, true);
+  res.json({ ok: true, paused: true });
+}));
+app.post('/events/:id/start', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  await setEventPaused(ev, false);
+  res.json({ ok: true, paused: false });
+}));
+
+// Modifie un stream en base et en mémoire
+function streamRoute(update) {
+  return withEvent(async (req, res, ev) => {
     const stream = ev.streams.find(s => s.id === req.params.sid);
-    if (stream) {
-      stream.is_disabled = false;
-      stream.failure_count = 0;
-      stream.last_failure_at = null;
-    }
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
+    if (!stream) return res.status(404).json({ error: 'stream introuvable' });
+    const changes = update(req.body || {}, stream);
+    const keys = Object.keys(changes);
+    await pool.query(
+      `UPDATE streams SET ${keys.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${keys.length + 1}`,
+      [...keys.map(k => changes[k]), stream.id]
+    );
+    Object.assign(stream, changes);
+    res.json({ ok: true, ...changes });
+  });
+}
 
-// Route pour modifier un stream existant
-app.put('/events/:id/streams/:sid', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    const { label, customTitle, customInterval } = req.body;
-    const intervalSec = customInterval ? Math.max(2, Math.min(300, parseInt(customInterval))) : null;
-    
-    await pool.query('UPDATE streams SET label=$1, custom_title=$2, custom_interval_sec=$3 WHERE id=$4 AND event_id=$5', 
-      [label, customTitle || null, intervalSec, req.params.sid, ev.id]);
-    
-    const stream = ev.streams.find(s => s.id === req.params.sid);
-    if (stream) {
-      stream.label = label;
-      stream.custom_title = customTitle || null;
-      stream.custom_interval_sec = intervalSec;
-    }
-    
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
+app.post('/events/:id/streams/:sid/favorite', requireAdmin, limiterWrites,
+  streamRoute(body => ({ is_favorite: !!body.is_favorite })));
+app.post('/events/:id/streams/:sid/reactivate', requireAdmin, limiterWrites,
+  streamRoute(() => ({ is_disabled: false, failure_count: 0, last_failure_at: null })));
+app.post('/events/:id/streams/:sid/pause', requireAdmin, limiterWrites,
+  streamRoute(() => ({ is_paused: true })));
+app.post('/events/:id/streams/:sid/start', requireAdmin, limiterWrites,
+  streamRoute(() => ({ is_paused: false })));
+app.put('/events/:id/streams/:sid', requireAdmin, limiterWrites, streamRoute((body, stream) => ({
+  label: String(body.label || stream.label).trim(),
+  custom_title: body.customTitle || null,
+  custom_interval_sec: body.customInterval ? Math.max(2, Math.min(300, Number.parseInt(body.customInterval, 10))) : null,
+})));
 
-// Pause d'un flux individuel
-app.post('/events/:id/streams/:sid/pause', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE streams SET is_paused=TRUE WHERE id=$1 AND event_id=$2', [req.params.sid, ev.id]);
-    
-    const stream = ev.streams.find(s => s.id === req.params.sid);
-    if (stream) {
-      stream.is_paused = true;
-    }
-    
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
+// Exposés pour les tests d'intégration
+export const internals = { events, pollOnce, endEvent, stopPolling, loadEvents };
 
-// Démarrage d'un flux individuel
-app.post('/events/:id/streams/:sid/start', requireAuth('admin'), limiterWrites, async (req, res) => {
-  try {
-    const ev = getEvent(req.params.id);
-    await pool.query('UPDATE streams SET is_paused=FALSE WHERE id=$1 AND event_id=$2', [req.params.sid, ev.id]);
-    
-    const stream = ev.streams.find(s => s.id === req.params.sid);
-    if (stream) {
-      stream.is_paused = false;
-    }
-    
-    res.json({ ok: true });
-  } catch {
-    res.status(404).end();
-  }
-});
+export async function init({ background = true } = {}) {
+  await migrate();
+  await loadEvents({ poll: background });
+  if (process.env.SEED_ON_START === 'true') await seed();
+  if (background) startStatsRefresher(pool);
+}
 
-init().then(() => {
-  app.listen(process.env.PORT || 4000, () => console.log('Backend prêt sur', process.env.PORT || 4000));
-});
+// Démarrage seulement si le fichier est lancé directement (pas dans les tests)
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  init().then(() => {
+    app.listen(process.env.PORT || 4000, () => console.log('Backend prêt sur', process.env.PORT || 4000));
+  }).catch(e => {
+    console.error('Démarrage impossible :', e);
+    process.exit(1);
+  });
+}

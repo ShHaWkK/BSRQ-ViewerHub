@@ -190,6 +190,11 @@ export async function generateMagicLink(redirect, ttlSec = 60 * 60 * 24 * 60, au
   });
   const data = await readJsonOrThrow(res);
   if (!data?.url) throw new Error('Réponse invalide lors de la génération du magic link');
+  // Le lien passe par le préfixe de l'API (/api/m/…) : tout proxy qui sert l'API le transmet au backend,
+  // même s'il n'a pas de règle dédiée à /m/ (cas du nginx de staging)
+  // L'adresse est celle du site ouvert par l'admin (le proxy peut masquer le port ou le protocole au backend)
+  const { pathname } = new URL(data.url, window.location.origin);
+  if (API_IS_RELATIVE && pathname.startsWith('/m/')) return `${window.location.origin}${API.replace(/\/+$/, '')}${pathname}`;
   return data.url;
 }
 
@@ -199,4 +204,36 @@ export async function logout() {
     credentials: 'include'
   });
   return readJsonOrThrow(res);
+}
+
+// --- Historique des lancements ---
+export async function getHistory() {
+  return readJsonOrThrow(await fetchWithFallback('/history', { credentials: 'include' }));
+}
+
+export async function getReport(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/report`, { credentials: 'include' }));
+}
+
+// Relit tout de suite les vues des rediffusions (le serveur limite à une fois toutes les 5 min)
+export async function refreshStats(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/stats/refresh`, { method: 'POST', credentials: 'include' }));
+}
+
+export async function endEvent(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/end`, { method: 'POST', credentials: 'include' }));
+}
+
+export async function reopenEvent(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/reopen`, { method: 'POST', credentials: 'include' }));
+}
+
+// URL d'un export CSV, à utiliser comme lien de téléchargement
+export function csvUrl(path) {
+  return joinUrl(API, path);
+}
+
+// Lancement précédent, minute par minute depuis son début (comparaison en direct)
+export async function getCompare(eventId) {
+  return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/compare`, { credentials: 'include' }));
 }

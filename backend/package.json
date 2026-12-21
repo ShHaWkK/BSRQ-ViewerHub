@@ -4,19 +4,18 @@
   "description": "Backend LiveDash",
   "main": "src/server.js",
   "type": "module",
-"scripts": {
-    "start": "node --experimental-fetch src/server.js",
-    "dev": "nodemon --experimental-fetch src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
     "lint": "eslint ."
   },
   "dependencies": {
-    "cors": "^2.8.5",
     "compression": "^1.7.4",
+    "cors": "^2.8.5",
     "dotenv": "^16.3.1",
     "express": "^4.18.2",
     "express-rate-limit": "^6.7.0",
-    "node-fetch": "^3.3.2",
     "pg": "^8.11.1"
   },
   "devDependencies": {
