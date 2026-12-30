@@ -20,7 +20,10 @@ export default function LiveViewer() {
 
   const main = streams.find(s => s.id === mainId) || streams.find(s => s.is_favorite) || streams[0];
   const others = streams.filter(s => s !== main);
-  const embed = (s, muted) => `https://www.youtube.com/embed/${s.video_id}?autoplay=1&mute=${muted ? 1 : 0}&playsinline=1`;
+  const embed = (s, muted) => (s.platform === 'twitch'
+    // Twitch exige le domaine qui intègre le lecteur (parent)
+    ? `https://player.twitch.tv/?channel=${encodeURIComponent(s.video_id)}&parent=${window.location.hostname}&autoplay=true&muted=${muted}`
+    : `https://www.youtube.com/embed/${s.video_id}?autoplay=1&mute=${muted ? 1 : 0}&playsinline=1`);
 
   return (
     <div className="rs">

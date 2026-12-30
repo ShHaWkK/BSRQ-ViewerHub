@@ -9,7 +9,9 @@ import dotenv from 'dotenv';
 import pool, { migrate } from './db.js';
 import { extractVideoId, generateAutoLabel } from '../utils/youtube.js';
 import { genId } from '../utils/id.js';
-import { fetchVideos, YoutubeError } from './youtube.js';
+import { fetchVideos, MAX_IDS_PER_CALL, setQuotaListener, YoutubeError } from './youtube.js';
+import { createQuota, quotaDay } from './quota.js';
+import { extractTwitchLogin, fetchChannels, fetchUser, twitchConfigured } from './twitch.js';
 import { idleDelayMs, liveValue, scheduledStart } from './live.js';
 import {
   computeSummary, getReport, insertVideoStats, listHistory, refreshEventStats,
@@ -228,65 +230,176 @@ function publicEvent(ev) {
   };
 }
 
-function schedulePoll(ev, delayMs) {
-  clearTimeout(ev.timer);
-  ev.timer = setTimeout(() => runPoll(ev), delayMs);
-  ev.timer.unref?.();
-}
+// --- Relevé commun ---
+// Un seul relevé pour tous les évènements : toutes les vidéos YouTube suivies partent dans le même appel
+// (50 par appel, 1 unité de quota chacun), toutes les chaînes Twitch dans un autre (100 par appel, sans quota).
+// Chaque évènement garde son rythme (ev.nextPollAt) ; ceux qui sont presque dus profitent du relevé en cours,
+// ce qui aligne vite tous les évènements sur un même relevé.
 
-function stopPolling(ev) {
-  clearTimeout(ev.timer);
-  ev.timer = null;
-}
+const ALIGN_SHARE = 0.3; // part de son délai dont un évènement peut être avancé pour partager un relevé
+const quota = createQuota({
+  persist: (day, units) => pool.query(
+    `INSERT INTO api_usage (day, api, units) VALUES ($1, 'youtube', $2)
+     ON CONFLICT (day, api) DO UPDATE SET units = GREATEST(api_usage.units, EXCLUDED.units)`, [day, units]),
+});
+setQuotaListener(() => quota.record(1));
 
-// Un seul relevé à la fois par évènement : le suivant est programmé à la fin du précédent
-async function runPoll(ev) {
-  if (events.get(ev.id) !== ev || ev.status === 'ended') return;
-  let next = ev.poll_interval_ms;
-  try {
-    next = await pollOnce(ev);
-  } catch (e) {
-    console.error(`Relevé de ${ev.name} :`, e.message);
-  }
-  if (events.get(ev.id) === ev && ev.status !== 'ended') schedulePoll(ev, next);
-}
+let cycleTimer = null;
+let cycleRunning = false;
+let lastTwitchError = '';
+
+const isTwitch = (s) => s.platform === 'twitch';
+// Streams à relire : ni désactivés, ni en pause, ni terminés sur YouTube
+const activeStreams = (ev) => ev.streams.filter(s => !s.is_disabled && !s.is_paused && !s.actual_end_at);
+const pollable = (ev) => ev.status !== 'ended' && !ev.is_paused && ev.nextPollAt != null;
+const delayOf = (ev) => ev.lastDelayMs ?? ev.poll_interval_ms;
+const usesYoutube = (ev) => activeStreams(ev).some(s => !isTwitch(s));
 
 function startPolling(ev) {
   if (ev.status === 'ended') return;
-  schedulePoll(ev, 0);
+  ev.nextPollAt = Date.now();
+  wakeCycle();
 }
 
-// Un relevé : renvoie le délai avant le suivant
-async function pollOnce(ev) {
-  if (ev.is_paused) return ev.poll_interval_ms;
-  if (ev.quotaPausedUntil && Date.now() < ev.quotaPausedUntil) return ev.quotaPausedUntil - Date.now();
-  ev.quotaPausedUntil = null;
+function stopPolling(ev) {
+  ev.nextPollAt = null;
+}
 
-  // Un stream terminé sur YouTube n'a plus de spectateurs en direct : inutile de le relire
-  const active = ev.streams.filter(s => !s.is_disabled && !s.is_paused && !s.actual_end_at);
-  const now = new Date();
-  let videos = new Map();
-  if (active.length) {
+// Vidéos YouTube et chaînes Twitch à relire pour ces évènements
+function targets(list) {
+  const yt = new Set();
+  const tw = new Set();
+  for (const ev of list) {
+    for (const s of activeStreams(ev)) (isTwitch(s) ? tw : yt).add(s.video_id);
+  }
+  return { yt: [...yt], tw: [...tw] };
+}
+
+// Moment où un relevé YouTube pour ces évènements peut partir sans dépasser le budget du jour
+function youtubeGate(list, now) {
+  const withYt = list.filter(usesYoutube);
+  if (!withYt.length) return now;
+  const units = Math.ceil(targets(withYt).yt.length / MAX_IDS_PER_CALL);
+  return quota.nextAllowedAt(units, Math.min(...withYt.map(delayOf)), now);
+}
+
+// Prochain relevé : le premier évènement dû ; ceux qui lisent YouTube attendent aussi le budget de quota
+function planCycle(now = Date.now()) {
+  const list = [...events.values()].filter(pollable);
+  if (!list.length) return null;
+  const yt = list.filter(usesYoutube);
+  const other = list.filter(ev => !usesYoutube(ev));
+  let at = Infinity;
+  if (yt.length) at = Math.max(Math.min(...yt.map(ev => ev.nextPollAt)), youtubeGate(yt, now));
+  if (other.length) at = Math.min(at, ...other.map(ev => ev.nextPollAt));
+  return Math.max(now, at);
+}
+
+function wakeCycle() {
+  if (cycleRunning) return; // le relevé en cours reprogramme le suivant en finissant
+  clearTimeout(cycleTimer);
+  const at = planCycle();
+  if (at === null) return;
+  cycleTimer = setTimeout(runCycle, Math.max(0, at - Date.now()));
+  cycleTimer.unref?.();
+}
+
+async function runCycle() {
+  if (cycleRunning) return;
+  cycleRunning = true;
+  try {
+    const now = Date.now();
+    // Dus, ou presque dus (ils partagent ce relevé au lieu d'en payer un autre juste après)
+    let list = [...events.values()].filter(ev => pollable(ev) && ev.nextPollAt - now <= delayOf(ev) * ALIGN_SHARE);
+    // Budget YouTube pas encore disponible : seuls les évènements sans YouTube passent
+    if (youtubeGate(list, now) > now + 50) list = list.filter(ev => !usesYoutube(ev));
+    if (list.length) await pollEvents(list);
+  } catch (e) {
+    console.error('Relevé commun :', e.message);
+  } finally {
+    cycleRunning = false;
+    wakeCycle();
+  }
+}
+
+// Lit YouTube et Twitch une seule fois pour tous ces évènements
+async function fetchAll(list) {
+  const { yt, tw } = targets(list.filter(ev => !ev.is_paused));
+  const data = { videos: new Map(), channels: new Map(), ytError: null, twError: null };
+  if (yt.length) {
+    try { data.videos = await fetchVideos(yt); } catch (e) { data.ytError = e; }
+  }
+  if (tw.length) {
     try {
-      videos = await fetchVideos(active.map(s => s.video_id));
+      data.channels = await fetchChannels(tw);
+      lastTwitchError = '';
     } catch (e) {
-      if (e instanceof YoutubeError && e.kind === 'quota') {
-        ev.quotaPausedUntil = Date.now() + QUOTA_BACKOFF_MS;
-        console.error(`${e.message} : suivi de ${ev.name} en pause 15 min`);
-        broadcast(ev, { type: 'status', data: publicEvent(ev) });
-        return QUOTA_BACKOFF_MS;
-      }
-      // Panne réseau ou YouTube : ce n'est pas la faute des streams, on ne les désactive pas
-      console.error(`Relevé de ${ev.name} : ${e.message}`);
-      return ev.poll_interval_ms;
+      data.twError = e;
+      // Même erreur à chaque relevé : un seul message dans les journaux
+      if (e.message !== lastTwitchError) console.error(`Twitch : ${e.message}`);
+      lastTwitchError = e.message;
     }
   }
+  return data;
+}
+
+async function pollEvents(list) {
+  const data = await fetchAll(list);
+  for (const ev of list) {
+    if (events.get(ev.id) !== ev || ev.status === 'ended') continue;
+    let next = ev.poll_interval_ms;
+    try {
+      next = await pollOnce(ev, data);
+    } catch (e) {
+      console.error(`Relevé de ${ev.name} :`, e.message);
+    }
+    if (events.get(ev.id) === ev && ev.status !== 'ended' && ev.nextPollAt != null) {
+      ev.lastDelayMs = next;
+      ev.nextPollAt = Date.now() + next;
+    }
+  }
+}
+
+// Un relevé d'un évènement : renvoie le délai avant le suivant.
+// data : relevé commun déjà lu ; sans lui, l'évènement est lu seul.
+async function pollOnce(ev, data) {
+  if (ev.is_paused) return ev.poll_interval_ms;
+  if (ev.quotaPausedUntil && Date.now() < ev.quotaPausedUntil) return ev.quotaPausedUntil - Date.now();
+  if (ev.quotaPausedUntil) {
+    ev.quotaPausedUntil = null;
+    broadcast(ev, { type: 'status', data: publicEvent(ev) });
+  }
+  const active = activeStreams(ev);
+  const now = new Date();
+  data ||= await fetchAll([ev]);
+  if (active.some(s => !isTwitch(s)) && data.ytError) {
+    const e = data.ytError;
+    if (e instanceof YoutubeError && e.kind === 'quota') {
+      quota.block(QUOTA_BACKOFF_MS);
+      ev.quotaPausedUntil = Date.now() + QUOTA_BACKOFF_MS;
+      console.error(`${e.message} : suivi de ${ev.name} en pause 15 min`);
+      broadcast(ev, { type: 'status', data: publicEvent(ev) });
+      return QUOTA_BACKOFF_MS;
+    }
+    // Panne réseau ou YouTube : ce n'est pas la faute des streams, on ne les désactive pas
+    console.error(`Relevé de ${ev.name} : ${e.message}`);
+    return ev.poll_interval_ms;
+  }
+  const { videos, channels } = data;
 
   const streamStates = {};
   const samples = [];
   const stats = [];
   let total = 0;
   for (const stream of active) {
+    if (isTwitch(stream)) {
+      const value = await twitchValue(stream, channels.get(stream.video_id), data.twError);
+      if (value.online) ev.lastOnlineAt = now.getTime();
+      streamStates[stream.id] = streamState(stream, value);
+      total += value.viewers;
+      samples.push({ streamId: stream.id, viewers: value.viewers });
+      continue;
+    }
     const video = videos.get(stream.video_id);
     if (!video) {
       // Absente d'une réponse valide : vidéo supprimée, privée ou mauvais ID
@@ -356,7 +469,8 @@ async function pollOnce(ev) {
     return ev.poll_interval_ms;
   }
   // En attente du direct : rythme selon l'heure programmée sur YouTube
-  const scheduled = scheduledStart(active);
+  // Une chaîne Twitch peut démarrer à tout moment : pas d'attente longue avec elle
+  const scheduled = active.some(isTwitch) ? null : scheduledStart(active);
   const at = scheduled === null ? null : new Date(scheduled);
   if (String(at) !== String(ev.scheduledStartAt ?? null)) {
     ev.scheduledStartAt = at;
@@ -365,11 +479,38 @@ async function pollOnce(ev) {
   return idleDelayMs(scheduled, { now: now.getTime(), pollMs: ev.poll_interval_ms, idleMs: IDLE_POLL_MS });
 }
 
+// Valeur en direct d'une chaîne Twitch. Absente de la réponse : pas en direct (Twitch ne donne ni heure
+// programmée ni heure de fin). Erreur Twitch : dernière valeur gardée quelques relevés, comme pour YouTube.
+async function twitchValue(stream, channel, error) {
+  if (error) return liveValue(stream, null);
+  if (channel) {
+    const changes = {};
+    if (!stream.actual_start_at && channel.startedAt) changes.actual_start_at = channel.startedAt;
+    if (channel.title && channel.title !== stream.yt_title) changes.yt_title = channel.title;
+    if (channel.displayName && channel.displayName !== stream.channel_title) changes.channel_title = channel.displayName;
+    const keys = Object.keys(changes);
+    if (keys.length) {
+      Object.assign(stream, changes);
+      await pool.query(
+        `UPDATE streams SET ${keys.map((k, i) => `${k} = $${i + 1}`).join(', ')} WHERE id = $${keys.length + 1}`,
+        [...keys.map(k => changes[k]), stream.id]
+      );
+    }
+    stream.twitchOffline = false;
+    return liveValue(stream, { concurrentViewers: channel.viewers, actualEndAt: null });
+  }
+  // Hors ligne après avoir été en direct : compte comme « fini » pour la clôture automatique
+  if (stream.actual_start_at) stream.twitchOffline = true;
+  stream.held = null;
+  return { viewers: 0, online: false, estimated: false };
+}
+
 // État d'un stream envoyé aux écrans : spectateurs, état, j'aime, commentaires et vues
 function streamState(stream, value, ended = false) {
   const st = stream.lastStats || {};
   return {
     id: stream.id,
+    platform: stream.platform || 'youtube',
     label: stream.custom_title || stream.label,
     current: value.viewers,
     online: value.online,
@@ -423,7 +564,7 @@ async function syncVideoInfo(stream, video) {
 function shouldEnd(ev, now) {
   if (!ev.started_at || !ev.streams.length) return false;
   // Fini sur YouTube, ou plus aucune vidéo lisible (toutes supprimées ou privées)
-  const finished = ev.streams.some(s => s.actual_end_at) || ev.streams.every(s => s.is_disabled);
+  const finished = ev.streams.some(s => s.actual_end_at || s.twitchOffline) || ev.streams.every(s => s.is_disabled);
   if (!finished) return false;
   if (Object.values(ev.state.streams).some(s => s.online)) return false;
   const lastOnline = ev.lastOnlineAt ?? new Date(ev.started_at).getTime();
@@ -540,6 +681,27 @@ function timeRange(req, ev) {
 // --- Routes ---
 app.get('/health', (req, res) => res.json({ ok: true }));
 
+// Quota YouTube du jour et rythme réel du relevé commun (administration)
+app.get('/quota', requireAdmin, (req, res) => {
+  const now = Date.now();
+  const list = [...events.values()].filter(pollable);
+  const yt = list.filter(usesYoutube);
+  const units = Math.ceil(targets(yt).yt.length / MAX_IDS_PER_CALL);
+  const desired = yt.length ? Math.min(...yt.map(ev => ev.poll_interval_ms)) : null;
+  const spacing = desired ? quota.spacingMs(units, desired, now) : null;
+  res.json({
+    youtube: {
+      ...quota.status(now),
+      videos: targets(yt).yt.length,
+      unitsPerPoll: units,
+      wantedEverySec: desired ? desired / 1000 : null,
+      everySec: spacing ? Math.round(spacing / 100) / 10 : null,
+      slowed: !!(spacing && desired && spacing > desired + 50),
+    },
+    twitch: { configured: twitchConfigured(), channels: targets(list).tw.length, error: lastTwitchError || null },
+  });
+});
+
 app.post('/events', requireAdmin, limiterWrites, async (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (!name) return res.status(400).json({ error: 'nom requis' });
@@ -608,14 +770,20 @@ app.post('/events/:id/reopen', requireAdmin, limiterWrites, withEvent(async (req
 
 app.post('/events/:id/streams', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
   const { label, urlOrId, customTitle, customInterval } = req.body || {};
-  const videoId = extractVideoId(urlOrId);
-  if (!videoId) return res.status(400).json({ error: 'id invalide' });
+  // Lien Twitch (twitch.tv/chaine) ou vidéo YouTube (lien ou identifiant)
+  const login = extractTwitchLogin(urlOrId);
+  if (login && !twitchConfigured()) {
+    return res.status(400).json({ error: 'Twitch n\'est pas configuré sur le serveur (TWITCH_CLIENT_ID et TWITCH_CLIENT_SECRET)' });
+  }
+  const platform = login ? 'twitch' : 'youtube';
+  const videoId = login || extractVideoId(urlOrId);
+  if (!videoId) return res.status(400).json({ error: 'Lien YouTube ou Twitch invalide' });
   const intervalSec = customInterval ? Math.max(2, Math.min(300, Number.parseInt(customInterval, 10))) : null;
-  const finalLabel = label && label.trim() ? label.trim() : generateAutoLabel(urlOrId);
+  const finalLabel = label && label.trim() ? label.trim() : (login || generateAutoLabel(urlOrId));
   const { rows: [stream] } = await pool.query(
-    `INSERT INTO streams(id,event_id,label,video_id,custom_title,custom_interval_sec)
-     VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [genId(), ev.id, finalLabel, videoId, customTitle || null, intervalSec]
+    `INSERT INTO streams(id,event_id,label,platform,video_id,custom_title,custom_interval_sec)
+     VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+    [genId(), ev.id, finalLabel, platform, videoId, customTitle || null, intervalSec]
   );
   ev.streams.push(stream);
   // Un nouveau stream sur un évènement en attente : relevé immédiat
@@ -664,12 +832,23 @@ async function handleYoutubeTitle(req, res) {
   } else {
     raw = String(req.query?.input || req.query?.url || '');
   }
+  const login = extractTwitchLogin(raw);
+  if (login) {
+    if (!twitchConfigured()) return res.status(503).json({ error: 'twitch_not_configured', message: 'Twitch n\'est pas configuré' });
+    try {
+      const user = await fetchUser(login);
+      if (!user) return res.status(404).json({ error: 'title_not_found', message: 'Chaîne Twitch introuvable' });
+      return res.json({ title: user.displayName, videoId: user.login, platform: 'twitch' });
+    } catch (e) {
+      return res.status(502).json({ error: 'twitch_error', message: e.message });
+    }
+  }
   const videoId = extractVideoId(raw.trim());
   if (!videoId) return res.status(400).json({ error: 'invalid_video_id', message: 'ID vidéo invalide' });
   try {
     const video = (await fetchVideos([videoId], 'snippet')).get(videoId);
     if (!video?.title) return res.status(404).json({ error: 'title_not_found', message: 'Titre introuvable' });
-    res.json({ title: video.title, videoId });
+    res.json({ title: video.title, videoId, platform: 'youtube' });
   } catch (e) {
     const status = e instanceof YoutubeError && e.kind === 'config' ? 500 : 502;
     res.status(status).json({ error: 'youtube_error', message: e.message });
@@ -871,10 +1050,14 @@ app.put('/events/:id/streams/:sid', requireAdmin, limiterWrites, streamRoute((bo
 })));
 
 // Exposés pour les tests d'intégration
-export const internals = { events, pollOnce, endEvent, stopPolling, loadEvents };
+export const internals = { events, pollOnce, pollEvents, endEvent, stopPolling, loadEvents, quota };
 
 export async function init({ background = true } = {}) {
   await migrate();
+  // Quota déjà consommé aujourd'hui (redémarrage en plein direct)
+  const day = quotaDay();
+  const { rows: [usage] } = await pool.query("SELECT units FROM api_usage WHERE day = $1 AND api = 'youtube'", [day]);
+  if (usage) quota.restore(day, usage.units);
   await loadEvents({ poll: background });
   if (process.env.SEED_ON_START === 'true') await seed();
   if (background) startStatsRefresher(pool);

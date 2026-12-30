@@ -119,7 +119,7 @@ export default function ClientDashboard({ admin = false }) {
           <div className="rs-kpi">
             <span className="rs-kpi__label">Streams en direct</span>
             <span className="rs-kpi__value">{a.onlineCount} sur {event?.streamCount ?? streams.length}</span>
-            <span className="rs-kpi__note">suivis sur YouTube</span>
+            <span className="rs-kpi__note">suivis sur {streams.some(s => s.platform === 'twitch') ? 'YouTube et Twitch' : 'YouTube'}</span>
           </div>
         </section>
 
@@ -155,9 +155,10 @@ export default function ClientDashboard({ admin = false }) {
                     <th scope="row" style={{ fontWeight: 600 }}>
                       <span style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
                         <span className="rs-swatch" style={{ background: SERIES[i % SERIES.length] }} />{s.label}
+                        {s.platform === 'twitch' && <span className="rs-sub" style={{ fontWeight: 400 }}>Twitch</span>}
                       </span>
                     </th>
-                    <td className="rs-hide-m rs-nowrap">{s.online ? <span className="rs-live">En direct</span> : s.ended ? 'Terminé' : <span className="rs-sub">Pas démarré</span>}</td>
+                    <td className="rs-hide-m rs-nowrap">{s.online ? <span className="rs-live">En direct</span> : s.ended ? 'Terminé' : <span className="rs-sub">{s.platform === 'twitch' ? 'Hors ligne' : 'Pas démarré'}</span>}</td>
                     <td className="r strong">
                       {s.estimated && <span className="rs-approx" title="YouTube n'a pas donné ce chiffre au dernier relevé : dernière valeur connue">≈ </span>}
                       {num(s.current)}

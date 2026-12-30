@@ -310,4 +310,96 @@ describeDb('historique des lancements', () => {
       expect(ev.peak_total).toBe(500);
     });
   });
+
+  // Plusieurs évènements en même temps, avec YouTube et Twitch
+  describe('relevé commun et Twitch', () => {
+    const tw = { live: {}, calls: 0 };
+    let twServer;
+    const ids = {};
+    const settle = () => new Promise(r => setTimeout(r, 100));
+
+    beforeAll(async () => {
+      twServer = http.createServer((req, res) => {
+        const url = new URL(req.url, 'http://x');
+        res.setHeader('Content-Type', 'application/json');
+        if (url.pathname.endsWith('/token')) return res.end(JSON.stringify({ access_token: 'jeton', expires_in: 3600 }));
+        if (url.pathname.endsWith('/users')) {
+          const login = url.searchParams.get('login');
+          return res.end(JSON.stringify({ data: [{ login, display_name: 'SpaceChan' }] }));
+        }
+        tw.calls++;
+        const logins = url.searchParams.getAll('user_login');
+        res.end(JSON.stringify({
+          data: logins.filter(l => tw.live[l] !== undefined).map(l => ({
+            user_login: l, user_name: l, type: 'live', title: 'Décollage', viewer_count: tw.live[l], started_at: START,
+          })),
+        }));
+      });
+      await new Promise(r => twServer.listen(0, r));
+      const base = `http://127.0.0.1:${twServer.address().port}`;
+      Object.assign(process.env, {
+        TWITCH_CLIENT_ID: 'client-test', TWITCH_CLIENT_SECRET: 'secret-test',
+        TWITCH_API_BASE: `${base}/helix`, TWITCH_AUTH_BASE: `${base}/oauth2`,
+      });
+      const create = async (name, links) => {
+        const res = await request(app).post('/events').set('Cookie', admin).send({ name, pollIntervalSec: 10 });
+        for (const urlOrId of links) {
+          const s = await request(app).post(`/events/${res.body.id}/streams`).set('Cookie', admin).send({ urlOrId, label: urlOrId });
+          expect(s.status).toBe(200);
+        }
+        internals.stopPolling(internals.events.get(res.body.id));
+        return res.body.id;
+      };
+      ids.a = await create('Vol A', ['FFFFFFFFFFF', 'GGGGGGGGGGG']);
+      ids.b = await create('Vol B', ['HHHHHHHHHHH', 'https://www.twitch.tv/SpaceChan']);
+      await settle();
+    });
+
+    afterAll(() => twServer.close());
+
+    test('un lien Twitch devient un stream Twitch', () => {
+      const s = internals.events.get(ids.b).streams.find(x => x.platform === 'twitch');
+      expect(s.video_id).toBe('spacechan');
+    });
+
+    test('le nom d\'une chaîne Twitch est proposé à l\'ajout', async () => {
+      const res = await request(app).get('/youtube/title/' + encodeURIComponent('https://twitch.tv/spacechan')).set('Cookie', admin);
+      expect(res.body).toEqual({ title: 'SpaceChan', videoId: 'spacechan', platform: 'twitch' });
+    });
+
+    test('deux évènements, trois vidéos YouTube : un seul appel à YouTube', async () => {
+      yt.videos = {
+        FFFFFFFFFFF: video({ viewers: 100, start: START }),
+        GGGGGGGGGGG: video({ viewers: 200, start: START }),
+        HHHHHHHHHHH: video({ viewers: 300, start: START }),
+      };
+      tw.live = { spacechan: 40 };
+      const before = { yt: yt.calls, tw: tw.calls, units: internals.quota.status().used };
+      await internals.pollEvents([internals.events.get(ids.a), internals.events.get(ids.b)]);
+      expect(yt.calls - before.yt).toBe(1);
+      expect(tw.calls - before.tw).toBe(1);
+      expect(internals.quota.status().used - before.units).toBe(1);
+      expect(internals.events.get(ids.a).state.total).toBe(300);
+      // YouTube et Twitch additionnés
+      const b = internals.events.get(ids.b).state;
+      expect(b.total).toBe(340);
+      expect(Object.values(b.streams).find(s => s.platform === 'twitch')).toMatchObject({ current: 40, online: true, likes: null });
+    });
+
+    test('quota visible par l\'administration', async () => {
+      const res = await request(app).get('/quota').set('Cookie', admin);
+      expect(res.status).toBe(200);
+      expect(res.body.youtube.used).toBeGreaterThan(0);
+      expect(res.body.youtube.budget).toBe(9000);
+      expect(res.body.twitch.configured).toBe(true);
+      expect((await request(app).get('/quota').set('Cookie', client)).status).toBe(401);
+    });
+
+    test('chaîne Twitch hors ligne après le direct : le direct se clôt', async () => {
+      tw.live = {};
+      yt.videos.HHHHHHHHHHH = video({ start: START, end: new Date().toISOString() });
+      await internals.pollEvents([internals.events.get(ids.b)]);
+      expect(internals.events.get(ids.b).status).toBe('ended');
+    });
+  });
 });

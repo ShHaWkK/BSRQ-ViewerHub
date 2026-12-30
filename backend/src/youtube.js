@@ -18,6 +18,12 @@ export class YoutubeError extends Error {
   }
 }
 
+// Prévenu à chaque appel envoyé à YouTube (1 unité de quota), pour le budget du jour
+let onCall = () => {};
+export function setQuotaListener(fn) {
+  onCall = typeof fn === 'function' ? fn : () => {};
+}
+
 export function chunk(list, size = MAX_IDS_PER_CALL) {
   const out = [];
   for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
@@ -56,6 +62,7 @@ async function callOnce(ids, parts) {
   url.searchParams.set('fields', FIELDS);
 
   let res;
+  onCall(1);
   try {
     // Clé dans un en-tête plutôt que dans l'URL : elle n'apparaît pas dans les journaux des proxys
     res = await fetch(url, { headers: { 'X-Goog-Api-Key': key }, signal: AbortSignal.timeout(TIMEOUT_MS) });

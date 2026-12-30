@@ -1,6 +1,6 @@
 // Historique des lancements : résumé figé à la fin du direct, relevés des rediffusions,
 // liste des lancements passés et rapport d'un lancement.
-import { fetchVideos, YoutubeError } from './youtube.js';
+import { fetchVideos } from './youtube.js';
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -45,10 +45,12 @@ export async function computeSummary(pool, eventId, from, to) {
   return { peak: agg?.peak ?? 0, avg: agg?.avg ?? 0, peakAt: top?.ts ?? null };
 }
 
-// Relit vues, likes et commentaires des vidéos d'un évènement terminé
-export async function refreshEventStats(pool, eventId) {
+// Relit vues, likes et commentaires des vidéos YouTube d'évènements terminés.
+// Toutes leurs vidéos partent ensemble : 50 vidéos par appel, 1 unité de quota par appel.
+export async function refreshEventsStats(pool, eventIds) {
+  if (!eventIds.length) return null;
   const { rows: streams } = await pool.query(
-    'SELECT id, video_id FROM streams WHERE event_id = $1', [eventId]
+    `SELECT id, video_id FROM streams WHERE event_id = ANY($1) AND COALESCE(platform, 'youtube') = 'youtube'`, [eventIds]
   );
   const now = new Date();
   if (streams.length) {
@@ -61,11 +63,13 @@ export async function refreshEventStats(pool, eventId) {
     }
     await insertVideoStats(pool, rows);
   }
-  await pool.query('UPDATE events SET stats_refreshed_at = $1 WHERE id = $2', [now, eventId]);
+  await pool.query('UPDATE events SET stats_refreshed_at = $1 WHERE id = ANY($2)', [now, eventIds]);
   return now;
 }
 
-// Tâche de fond : relit les évènements terminés dont la dernière lecture est assez ancienne
+export const refreshEventStats = (pool, eventId) => refreshEventsStats(pool, [eventId]);
+
+// Tâche de fond : relit en une fois les évènements terminés dont la dernière lecture est assez ancienne
 export async function refreshDueEvents(pool, now = Date.now()) {
   const { rows } = await pool.query(
     `SELECT id, ended_at, stats_refreshed_at FROM events
@@ -73,18 +77,15 @@ export async function refreshDueEvents(pool, now = Date.now()) {
   );
   const due = rows.filter(r => !r.stats_refreshed_at
     || now - new Date(r.stats_refreshed_at).getTime() >= refreshEveryMs(r.ended_at, now));
-  let refreshed = 0;
-  for (const ev of due) {
-    try {
-      await refreshEventStats(pool, ev.id);
-      refreshed++;
-    } catch (e) {
-      console.error(`Relecture des vues impossible pour ${ev.id} :`, e.message);
-      // Quota épuisé : inutile d'essayer les suivants maintenant
-      if (e instanceof YoutubeError && e.kind === 'quota') break;
-    }
+  if (!due.length) return 0;
+  try {
+    await refreshEventsStats(pool, due.map(r => r.id));
+  } catch (e) {
+    // Quota épuisé ou panne : on réessaiera au prochain passage
+    console.error('Relecture des vues impossible :', e.message);
+    return 0;
   }
-  return refreshed;
+  return due.length;
 }
 
 export function startStatsRefresher(pool, checkEveryMs = 5 * 60_000) {

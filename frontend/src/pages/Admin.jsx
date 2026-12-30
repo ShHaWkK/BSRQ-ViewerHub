@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { getEvents, createEvent, updateEvent, deleteEvent, generateMagicLink } from '../api.js';
 import AppHeader from '../components/AppHeader.jsx';
 import Modal from '../components/Modal.jsx';
+import QuotaStatus from '../components/QuotaStatus.jsx';
 import { num, shortDate } from '../lib/format.js';
 
 const MIN_INTERVAL = 5; // le serveur refuse moins de 5 s
@@ -105,9 +106,11 @@ export default function Admin() {
         <div className="rs-row">
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <h1 className="rs-h1">Évènements</h1>
-            <p className="rs-lead">Créez un évènement, ajoutez ses streams YouTube, puis partagez la régie au client.</p>
+            <p className="rs-lead">Créez un évènement, ajoutez ses streams YouTube ou Twitch, puis partagez la régie au client.</p>
           </div>
         </div>
+
+        <QuotaStatus />
 
         <section className="rs-section">
           <h2 className="rs-h2">Nouvel évènement</h2>

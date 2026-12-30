@@ -74,7 +74,7 @@ export default function ScreenMode() {
                   : a.record ? 'son pic, battu' : 'pic à battre'}</em>
               </div>
             )}
-            <div><span>Streams en direct</span><strong>{a.onlineCount} sur {event?.streamCount ?? streams.length}</strong><em>YouTube</em></div>
+            <div><span>Streams en direct</span><strong>{a.onlineCount} sur {event?.streamCount ?? streams.length}</strong><em>{streams.some(s => s.platform === 'twitch') ? 'YouTube et Twitch' : 'YouTube'}</em></div>
             {a.engagement.likes !== null && event?.startedAt && (
               <div><span>J'aime</span><strong><AnimatedNumber value={a.engagement.likes} /></strong><em>tous streams</em></div>
             )}

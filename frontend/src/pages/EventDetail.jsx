@@ -43,7 +43,7 @@ export default function EventDetail() {
     return () => clearInterval(t);
   }, [refresh]);
 
-  // Titre YouTube proposé comme nom du stream, tant que l'utilisateur n'a pas écrit le sien
+  // Titre YouTube ou nom de la chaîne Twitch proposé comme nom du stream, tant que l'utilisateur n'a pas écrit le sien
   useEffect(() => {
     const raw = form.urlOrId.trim();
     if (!raw) return undefined;
@@ -164,8 +164,8 @@ export default function EventDetail() {
         <section className="rs-section">
           <h2 className="rs-h2">Ajouter un stream</h2>
           <form className="rs-form rs-form--3" onSubmit={onAdd}>
-            <label className="rs-label">Lien YouTube ou identifiant de la vidéo
-              <input className="rs-field" value={form.urlOrId} required placeholder="https://www.youtube.com/watch?v=…"
+            <label className="rs-label">Lien YouTube ou Twitch
+              <input className="rs-field" value={form.urlOrId} required placeholder="youtube.com/watch?v=… ou twitch.tv/chaîne"
                 onChange={e => setForm({ ...form, urlOrId: e.target.value })} />
             </label>
             <label className="rs-label">Nom affiché
@@ -202,7 +202,9 @@ export default function EventDetail() {
                       {s.is_favorite && <span className="rs-badge rs-badge--admin" style={{ marginLeft: 10 }}>Principal</span>}
                       <span className="sub">
                         {s.custom_title ? `${s.label}, ` : ''}
-                        <a href={`https://www.youtube.com/watch?v=${s.video_id}`} target="_blank" rel="noreferrer">{s.video_id}</a>
+                        {s.platform === 'twitch'
+                          ? <>Twitch, <a href={`https://www.twitch.tv/${s.video_id}`} target="_blank" rel="noreferrer">{s.video_id}</a></>
+                          : <a href={`https://www.youtube.com/watch?v=${s.video_id}`} target="_blank" rel="noreferrer">{s.video_id}</a>}
                       </span>
                     </th>
                     <td className="rs-hide-m rs-nowrap">{streamState(s, live[s.id], ended)}</td>
@@ -233,7 +235,7 @@ export default function EventDetail() {
               </tbody>
             </table>
           )}
-          <p className="rs-sub" style={{ margin: 0 }}>Un stream est désactivé après 3 relevés sans réponse de YouTube pour cette vidéo. Une panne réseau ou un quota atteint ne le désactive pas.</p>
+          <p className="rs-sub" style={{ margin: 0 }}>Un stream YouTube est désactivé après 3 relevés sans réponse de YouTube pour cette vidéo. Une panne réseau ou un quota atteint ne le désactive pas. Une chaîne Twitch hors ligne reste suivie : elle compte dès qu'elle passe en direct.</p>
         </section>
       </main>
 

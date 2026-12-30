@@ -51,9 +51,22 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 - **Comparaison avec le vol précédent** (`GET /events/:id/compare`) : sa valeur à la même minute du direct, sa courbe en ambre (avec la suite pendant le direct) et le bandeau « Record battu ».
 - **Mode écran** (`/event/:id/ecran`) : pour la salle de contrôle, plein écran, écran maintenu allumé.
 
+### Quota YouTube et relevé commun
+- **Un seul relevé pour tous les évènements** : toutes les vidéos suivies, tous directs confondus, partent dans le même appel `videos.list` (50 vidéos par appel, 1 unité de quota par appel). 20 liens coûtent 1 unité par relevé, pas 20. Relevé toutes les 10 s pendant 24 h : 8 640 unités au plus.
+- **Budget surveillé** (`YT_DAILY_QUOTA`, 10 000 par défaut) : unités comptées et gardées en base (table `api_usage`, relue au redémarrage), 10 % en réserve. Si la demande actuelle ne tient pas jusqu'à la remise à zéro (minuit heure du Pacifique, 9 h à Paris), les relevés s'espacent juste assez au lieu de s'arrêter. `GET /quota` (admin) et la page Évènements de l'admin affichent l'état.
+- **Rediffusions** : les vues de tous les lancements terminés sont relues ensemble, dans le même appel.
+
+### Twitch
+- Coller un lien `twitch.tv/chaine` dans « Ajouter un stream » : les spectateurs de la chaîne s'ajoutent au total, à la Régie, au mode écran et à l'historique. Twitch ne donne ni j'aime ni commentaires.
+- API Helix `streams` : 100 chaînes par appel, sans quota journalier. Identifiants : `TWITCH_CLIENT_ID` et `TWITCH_CLIENT_SECRET` (jeton d'application obtenu et renouvelé par le serveur).
+- Une chaîne hors ligne reste suivie ; hors ligne après avoir été en direct, elle compte comme terminée pour la clôture automatique.
+
 ### Tester en local sans clé YouTube
 ```bash
 cd backend && node tools/fake-youtube.js        # fausse API sur :4100 (FAKE_DROP_RATE=0.1 : réponses incomplètes ; ID commençant par SCHED : direct programmé)
+```
+```bash
+cd backend && node tools/fake-twitch.js         # fausse API Twitch sur :4200 (chaîne commençant par « off » : hors ligne)
 ```
 ```bash
 cd backend && DB_URL=postgres://... node tools/seed-demo.js   # 3 lancements terminés de démo
