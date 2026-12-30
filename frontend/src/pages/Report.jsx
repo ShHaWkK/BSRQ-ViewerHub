@@ -89,22 +89,36 @@ export default function Report() {
           </div>
         </div>
 
+        {ev.imported && (
+          <p className="rs-sub" style={{ margin: 0 }}>
+            Lancement importé depuis YouTube après le direct : vues, j'aime et commentaires sont connus, mais pas le pic ni la courbe des spectateurs,
+            que YouTube ne garde pas.
+          </p>
+        )}
         <section aria-label="Chiffres du direct" className="rs-kpis">
-          <div className="rs-kpi"><span className="rs-kpi__label">Pic</span><span className="rs-kpi__value">{num(ev.peak)}</span>
-            <span className="rs-kpi__note">spectateurs à {time(ev.peakAt)}</span></div>
+          <div className="rs-kpi"><span className="rs-kpi__label">Pic</span><span className="rs-kpi__value">{ev.imported ? 'inconnu' : num(ev.peak)}</span>
+            <span className="rs-kpi__note">{ev.imported ? 'non mesuré' : `spectateurs à ${time(ev.peakAt)}`}</span></div>
           <div className="rs-kpi"><span className="rs-kpi__label">Moyenne</span><span className="rs-kpi__value">{num(ev.avg)}</span>
             <span className="rs-kpi__note">spectateurs sur {duration(ev.durationMin)}</span></div>
           <div className="rs-kpi"><span className="rs-kpi__label">Durée</span><span className="rs-kpi__value">{duration(ev.durationMin)}</span>
             <span className="rs-kpi__note">du premier au dernier stream</span></div>
-          <div className="rs-kpi"><span className="rs-kpi__label">{main?.isMain ? 'Stream principal au pic' : 'Premier stream au pic'}</span>
-            <span className="rs-kpi__value">{pct(main?.atEventPeak ?? 0, atPeakTotal)}</span>
-            <span className="rs-kpi__note">{main?.label}</span></div>
+          {ev.imported ? (
+            <div className="rs-kpi"><span className="rs-kpi__label">Vues</span>
+              <span className="rs-kpi__value">{num(streams.reduce((acc, s) => acc + (s.views ?? 0), 0))}</span>
+              <span className="rs-kpi__note">sur {streams.length} vidéo{streams.length > 1 ? 's' : ''}</span></div>
+          ) : (
+            <div className="rs-kpi"><span className="rs-kpi__label">{main?.isMain ? 'Stream principal au pic' : 'Premier stream au pic'}</span>
+              <span className="rs-kpi__value">{pct(main?.atEventPeak ?? 0, atPeakTotal)}</span>
+              <span className="rs-kpi__note">{main?.label}</span></div>
+          )}
         </section>
 
-        <section className="rs-section">
-          <h2 className="rs-h2" style={{ marginBottom: 20 }}>Spectateurs pendant le direct</h2>
-          <AreaChart points={curve} height={260} markers={ev.peakAt ? [{ ts: ev.peakAt, label: 'Pic' }] : []} />
-        </section>
+        {!ev.imported && (
+          <section className="rs-section">
+            <h2 className="rs-h2" style={{ marginBottom: 20 }}>Spectateurs pendant le direct</h2>
+            <AreaChart points={curve} height={260} markers={ev.peakAt ? [{ ts: ev.peakAt, label: 'Pic' }] : []} />
+          </section>
+        )}
 
         {ended && (
           <section aria-labelledby="rd" className="rs-section" style={{ borderTop: '1px solid var(--rs-line-3)', paddingTop: 22, gap: 18 }}>
@@ -158,7 +172,7 @@ export default function Report() {
           </section>
         )}
 
-        <section className="rs-section">
+        {!ev.imported && (<section className="rs-section">
           <h2 className="rs-h2">Streams au pic{ev.peakAt ? ` de ${time(ev.peakAt)}` : ''}</h2>
           <table className="rs-table">
             <thead><tr><th scope="col">Stream</th><th scope="col" className="r">Spectateurs</th><th scope="col" className="r">Part</th><th scope="col" className="r rs-hide-m">Son pic</th></tr></thead>
@@ -174,7 +188,7 @@ export default function Report() {
               <tr><th scope="row" className="strong">Total</th><td className="r strong">{num(atPeakTotal)}</td><td className="r">100 %</td><td className="rs-hide-m" /></tr>
             </tbody>
           </table>
-        </section>
+        </section>)}
 
         <p className="rs-sub" style={{ margin: 0, fontSize: 12, borderTop: '1px solid var(--rs-line)', paddingTop: 16 }}>
           Audience simultanée mesurée sur YouTube pendant le direct. Vues, likes et commentaires : compteurs publics de YouTube, relus après le direct.

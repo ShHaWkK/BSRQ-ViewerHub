@@ -116,7 +116,7 @@ export async function listHistory(pool) {
   const { rows } = await pool.query(
     `WITH ${LATEST_STATS_CTE}
      SELECT e.id, e.name, e.started_at, e.ended_at, e.peak_total, e.peak_at, e.avg_total,
-            e.stats_refreshed_at,
+            e.stats_refreshed_at, e.imported,
             COUNT(s.id)::int AS stream_count,
             COUNT(s.actual_start_at)::int AS streams_started,
             COALESCE(SUM(l.view_count), 0)::bigint AS views,
@@ -136,9 +136,11 @@ export async function listHistory(pool) {
     endedAt: r.ended_at,
     durationMin: r.started_at && r.ended_at
       ? Math.round((new Date(r.ended_at) - new Date(r.started_at)) / 60_000) : null,
-    peak: r.peak_total ?? 0,
+    // Lancement importé : pic et moyenne inconnus (YouTube ne garde pas l'audience en direct)
+    peak: r.imported ? null : r.peak_total ?? 0,
     peakAt: r.peak_at,
-    avg: r.avg_total ?? 0,
+    avg: r.imported ? null : r.avg_total ?? 0,
+    imported: !!r.imported,
     streamCount: r.stream_count,
     streamsStarted: r.streams_started,
     views: Number(r.views),
@@ -146,7 +148,7 @@ export async function listHistory(pool) {
     comments: Number(r.comments),
     statsRefreshedAt: r.stats_refreshed_at,
   }));
-  const record = launches.reduce((best, l) => (!best || l.peak > best.peak ? l : best), null);
+  const record = launches.filter(l => l.peak !== null).reduce((best, l) => (!best || l.peak > best.peak ? l : best), null);
   // Les dates viennent de Postgres en objets Date : on compare les instants, pas le texte
   const lastMs = Math.max(0, ...launches.map(l => (l.statsRefreshedAt ? new Date(l.statsRefreshedAt).getTime() : 0)));
   const lastRefresh = lastMs ? new Date(lastMs).toISOString() : null;
@@ -188,7 +190,8 @@ export function replaySeries(statsByStream, endedAt, now = Date.now(), maxDays =
 // Rapport complet d'un lancement : résumé, courbe, streams au pic et rediffusions
 export async function getReport(pool, eventId, now = Date.now()) {
   const { rows: [ev] } = await pool.query(
-    `SELECT id, name, status, created_at, started_at, ended_at, peak_total, peak_at, avg_total, stats_refreshed_at
+    `SELECT id, name, status, created_at, started_at, ended_at, peak_total, peak_at, avg_total, stats_refreshed_at,
+            imported
      FROM events WHERE id = $1 AND COALESCE(is_deleted, FALSE) = FALSE`, [eventId]
   );
   if (!ev) return null;
@@ -249,7 +252,7 @@ export async function getReport(pool, eventId, now = Date.now()) {
       channel: s.channel_title,
       startedAt: s.actual_start_at,
       endedAt: s.actual_end_at,
-      peak: s.peak ?? 0,
+      peak: ev.imported ? null : s.peak ?? 0,
       atEventPeak: peakByStream.get(s.id) ?? null,
       viewsAtEnd: atEnd ? Number(atEnd.view_count ?? 0) : null,
       views: latest ? Number(latest.view_count ?? 0) : null,
@@ -269,7 +272,9 @@ export async function getReport(pool, eventId, now = Date.now()) {
       startedAt: ev.started_at,
       endedAt: ev.ended_at,
       durationMin: Math.round(durationSec / 60),
-      peak: ev.peak_total ?? Math.max(0, ...curve.rows.map(r => r.total)),
+      // Lancement importé après coup : pic inconnu (YouTube ne garde pas l'audience en direct)
+      peak: ev.imported ? null : ev.peak_total ?? Math.max(0, ...curve.rows.map(r => r.total)),
+      imported: !!ev.imported,
       peakAt: ev.peak_at,
       avg: ev.avg_total ?? null,
       statsRefreshedAt: ev.stats_refreshed_at,

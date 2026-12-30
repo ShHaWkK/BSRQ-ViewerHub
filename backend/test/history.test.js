@@ -7,7 +7,7 @@ const DB = process.env.TEST_DB_URL;
 const describeDb = DB ? describe : describe.skip;
 
 // Fausse API YouTube : réponses pilotées par le test
-const yt = { videos: {}, fail: null, calls: 0 };
+const yt = { videos: {}, fail: null, calls: 0, search: [], searches: [] };
 function fakeYoutube() {
   return http.createServer((req, res) => {
     yt.calls++;
@@ -21,6 +21,10 @@ function fakeYoutube() {
     if (yt.fail === 'down') {
       res.statusCode = 500;
       return res.end('{}');
+    }
+    if (url.pathname.endsWith('/search')) {
+      yt.searches.push(Object.fromEntries(url.searchParams));
+      return res.end(JSON.stringify({ items: yt.search }));
     }
     const ids = url.searchParams.get('id').split(',');
     res.end(JSON.stringify({ items: ids.filter(id => yt.videos[id]).map(id => ({ id, ...yt.videos[id] })) }));
@@ -400,6 +404,157 @@ describeDb('historique des lancements', () => {
       yt.videos.HHHHHHHHHHH = video({ start: START, end: new Date().toISOString() });
       await internals.pollEvents([internals.events.get(ids.b)]);
       expect(internals.events.get(ids.b).status).toBe('ended');
+    });
+  });
+
+  describe('découverte des directs', () => {
+    const claude = { calls: [], plan: null, rank: null };
+    let claudeServer;
+    let eventId;
+    const hit = (id, title, channel, broadcast = 'live') => ({
+      id: { videoId: id }, snippet: { title, channelTitle: channel, liveBroadcastContent: broadcast },
+    });
+
+    beforeAll(async () => {
+      for (const k of ['TWITCH_CLIENT_ID', 'TWITCH_CLIENT_SECRET', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) delete process.env[k];
+      // Fausse API Claude : réponse JSON selon la demande (mots-clés ou classement)
+      claudeServer = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+          const sent = JSON.parse(body);
+          claude.calls.push(sent);
+          const text = sent.messages[0].content.includes('<candidats>') ? claude.rank : claude.plan;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({
+            id: 'msg_test', type: 'message', role: 'assistant', model: sent.model,
+            content: [{ type: 'text', text: JSON.stringify(text) }],
+            stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 10, output_tokens: 10 },
+          }));
+        });
+      });
+      await new Promise(r => claudeServer.listen(0, r));
+      const created = await request(app).post('/events').set('Cookie', admin).send({ name: 'Démo, Ariane 6 VA273' });
+      eventId = created.body.id;
+      internals.stopPolling(internals.events.get(eventId));
+      yt.fail = null;
+      internals.quota.block(0); // levée du blocage laissé par le test « quota épuisé »
+      yt.search = [
+        hit('LIVE0000001', 'Ariane 6 VA273 en direct', 'Arianespace'),
+        hit('SCHED000002', 'Ariane 6 VA273 : compte à rebours', 'CNES', 'upcoming'),
+        hit('LIVE0000003', 'Recette du jour', 'Cuisine TV'),
+      ];
+      const titled = (v, title, channelTitle) => ({ ...v, snippet: { title, channelTitle } });
+      yt.videos.LIVE0000001 = titled(video({ viewers: 5000, start: START }), 'Ariane 6 VA273 en direct', 'Arianespace');
+      yt.videos.SCHED000002 = titled(video({}), 'Ariane 6 VA273 : compte à rebours', 'CNES');
+      yt.videos.LIVE0000003 = titled(video({ viewers: 20, start: START }), 'Recette du jour', 'Cuisine TV');
+    });
+
+    afterAll(() => claudeServer.close());
+
+    test('sans Claude : recherche sur le nom, 101 unités, gardée en base', async () => {
+      const before = internals.quota.status().used;
+      const res = await request(app).post(`/events/${eventId}/discover`).set('Cookie', admin).send({});
+      expect(res.status).toBe(200);
+      expect(yt.searches.at(-1).q).toBe('Ariane 6 VA273');
+      expect(yt.searches.at(-1).type).toBe('video');
+      expect(internals.quota.status().used - before).toBe(101);
+      const { result, config } = res.body;
+      expect(result.ai).toBe(false);
+      expect(config.ai).toBe(false);
+      expect(result.candidates.map(c => c.id)).toEqual(['LIVE0000001', 'SCHED000002', 'LIVE0000003']);
+      expect(result.candidates[0]).toMatchObject({ platform: 'youtube', status: 'live', viewers: 5000, added: false });
+      expect(result.candidates[1].status).toBe('upcoming');
+      // Relu sans nouvelle recherche
+      const searches = yt.searches.length;
+      const again = await request(app).get(`/events/${eventId}/discover`).set('Cookie', admin);
+      expect(again.body.result.query).toBe('Ariane 6 VA273');
+      expect(yt.searches.length).toBe(searches);
+      expect((await request(app).get(`/events/${eventId}/discover`).set('Cookie', client)).status).toBe(401);
+    });
+
+    test('un candidat ajouté est marqué comme suivi', async () => {
+      await request(app).post(`/events/${eventId}/streams`).set('Cookie', admin).send({ urlOrId: 'LIVE0000001', label: 'Arianespace' });
+      internals.stopPolling(internals.events.get(eventId));
+      const res = await request(app).get(`/events/${eventId}/discover`).set('Cookie', admin);
+      expect(res.body.result.candidates.find(c => c.id === 'LIVE0000001').added).toBe(true);
+    });
+
+    test('avec Claude : mots-clés choisis, classement, hors-sujet masqué', async () => {
+      process.env.ANTHROPIC_API_KEY = 'test';
+      process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${claudeServer.address().port}`;
+      claude.plan = { youtube_query: 'Ariane 6 VA273 lancement direct', twitch_query: 'Ariane 6', explanation: 'Nom du vol et du lanceur.' };
+      claude.rank = { results: [
+        { key: 'youtube:LIVE0000001', relevance: 95, reason: 'Chaîne officielle' },
+        { key: 'youtube:SCHED000002', relevance: 80, reason: 'Même vol, programmé' },
+        { key: 'youtube:LIVE0000003', relevance: 2, reason: 'Sans rapport' },
+        { key: 'youtube:INCONNU', relevance: 99, reason: 'inventé' },
+      ] };
+      const res = await request(app).post(`/events/${eventId}/discover`).set('Cookie', admin).send({ hint: 'Kourou' });
+      expect(res.status).toBe(200);
+      const { result } = res.body;
+      expect(result.ai).toBe(true);
+      expect(result.query).toBe('Ariane 6 VA273 lancement direct');
+      expect(yt.searches.at(-1).q).toBe('Ariane 6 VA273 lancement direct');
+      expect(result.candidates.map(c => c.id)).toEqual(['LIVE0000001', 'SCHED000002']);
+      expect(result.hidden).toBe(1);
+      expect(result.candidates[0].reason).toBe('Chaîne officielle');
+      // Deux appels : mots-clés (avec la recherche précédente) puis classement
+      expect(claude.calls.length).toBe(2);
+      expect(claude.calls[0].messages[0].content).toContain('Recherche précédente');
+      expect(claude.calls[0].messages[0].content).toContain('Kourou');
+      expect(claude.calls[0].output_config.format.type).toBe('json_schema');
+    });
+
+    test('Claude en panne : recherche simple quand même', async () => {
+      claude.plan = { nope: true };
+      claude.rank = { nope: true };
+      const res = await request(app).post(`/events/${eventId}/discover`).set('Cookie', admin).send({});
+      expect(res.status).toBe(200);
+      expect(res.body.result.ai).toBe(false);
+      expect(res.body.result.query).toBe('Ariane 6 VA273');
+      expect(res.body.result.note).toMatch(/recherche simple/);
+      expect(res.body.result.candidates).toHaveLength(3);
+      delete process.env.ANTHROPIC_API_KEY;
+    });
+
+    test('quota insuffisant : la recherche est refusée sans appel', async () => {
+      const searches = yt.searches.length;
+      const filler = internals.quota.status().remaining - 50;
+      internals.quota.record(filler);
+      const res = await request(app).post(`/events/${eventId}/discover`).set('Cookie', admin).send({ useAi: false });
+      expect(res.status).toBe(429);
+      expect(yt.searches.length).toBe(searches);
+      expect(res.body.error).toMatch(/101/);
+      // On rend les unités pour les tests suivants
+      internals.quota.record(-filler);
+    });
+
+    test('directs passés : recherche des directs terminés puis import dans l\'historique', async () => {
+      const past = video({ start: '2026-11-04T21:00:00Z', end: '2026-11-04T22:20:00Z', views: 52000, likes: 2100, comments: 300 });
+      yt.videos.PAST0000001 = past;
+      yt.videos.PAST0000002 = { ...past, statistics: { viewCount: '8000', likeCount: '400', commentCount: '20' } };
+      yt.search = [hit('PAST0000001', 'Ariane 6 VA272 en direct', 'Arianespace', 'none'),
+        hit('PAST0000002', 'VA272 live', 'ESA', 'none'), hit('LIVE0000003', 'Recette', 'Cuisine TV')];
+      const found = await request(app).post('/discover/past').set('Cookie', admin).send({ query: 'Ariane 6 VA272', useAi: false });
+      expect(found.status).toBe(200);
+      expect(yt.searches.at(-1).eventType).toBe('completed');
+      expect(found.body.result.candidates.map(c => c.id)).toEqual(['PAST0000001', 'PAST0000002']);
+      expect(found.body.result.candidates[0]).toMatchObject({ status: 'ended', views: 52000 });
+
+      const imported = await request(app).post('/discover/import').set('Cookie', admin)
+        .send({ launches: [{ name: 'Ariane 6 VA272', videoIds: ['PAST0000001', 'PAST0000002'] }] });
+      expect(imported.status).toBe(200);
+      expect(imported.body.created).toHaveLength(1);
+      const launch = (await request(app).get('/history').set('Cookie', client)).body.launches
+        .find(l => l.id === imported.body.created[0].id);
+      expect(launch).toMatchObject({ name: 'Ariane 6 VA272', imported: true, peak: null, streamCount: 2, views: 60000, likes: 2500 });
+      expect(new Date(launch.startedAt).toISOString()).toBe('2026-11-04T21:00:00.000Z');
+      const report = await request(app).get(`/events/${launch.id}/report`).set('Cookie', client);
+      expect(report.body.event).toMatchObject({ imported: true, peak: null });
+      // Les vidéos déjà importées sont marquées à la recherche suivante
+      const again = await request(app).post('/discover/past').set('Cookie', admin).send({ query: 'Ariane 6 VA272', useAi: false });
+      expect(again.body.result.candidates.every(c => c.added)).toBe(true);
     });
   });
 });

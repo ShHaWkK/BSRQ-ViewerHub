@@ -1,5 +1,6 @@
-// Client minimal de l'API YouTube Data v3 (videos.list).
-// Un appel coûte 1 unité de quota, quelles que soient les parties demandées, pour 50 vidéos au plus.
+// Client minimal de l'API YouTube Data v3.
+// videos.list : 1 unité de quota par appel, quelles que soient les parties demandées, pour 50 vidéos au plus.
+// search.list : 100 unités par appel (recherche de directs, à la demande seulement).
 
 const API_BASE = () => (process.env.YT_API_BASE || 'https://www.googleapis.com/youtube/v3').replace(/\/+$/, '');
 const TIMEOUT_MS = 10_000;
@@ -18,7 +19,7 @@ export class YoutubeError extends Error {
   }
 }
 
-// Prévenu à chaque appel envoyé à YouTube (1 unité de quota), pour le budget du jour
+// Prévenu à chaque appel envoyé à YouTube, avec son coût en unités, pour le budget du jour
 let onCall = () => {};
 export function setQuotaListener(fn) {
   onCall = typeof fn === 'function' ? fn : () => {};
@@ -53,16 +54,15 @@ export function parseVideo(item) {
   };
 }
 
-async function callOnce(ids, parts) {
+// Appel à l'API YouTube ; `units` : coût en quota (1 pour videos.list, 100 pour search.list)
+async function request(path, params, units) {
   const key = process.env.YT_API_KEY;
   if (!key) throw new YoutubeError('config', 'YT_API_KEY manquante');
-  const url = new URL(`${API_BASE()}/videos`);
-  url.searchParams.set('part', parts);
-  url.searchParams.set('id', ids.join(','));
-  url.searchParams.set('fields', FIELDS);
+  const url = new URL(`${API_BASE()}/${path}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
   let res;
-  onCall(1);
+  onCall(units);
   try {
     // Clé dans un en-tête plutôt que dans l'URL : elle n'apparaît pas dans les journaux des proxys
     res = await fetch(url, { headers: { 'X-Goog-Api-Key': key }, signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -77,7 +77,39 @@ async function callOnce(ids, parts) {
     if (res.status === 403) throw new YoutubeError('auth', `Accès refusé par YouTube : ${reason}`);
     throw new YoutubeError('http', `YouTube HTTP ${res.status} ${reason}`);
   }
+  return body;
+}
+
+async function callOnce(ids, parts) {
+  const body = await request('videos', { part: parts, id: ids.join(','), fields: FIELDS }, 1);
   return (body.items || []).map(parseVideo);
+}
+
+// Coût d'une recherche YouTube (search.list) : 100 fois un relevé
+export const SEARCH_COST = 100;
+
+// Recherche de vidéos : directs en cours, programmés et récents. 100 unités de quota par appel.
+// eventType : 'completed' pour les directs terminés (import de l'historique)
+export async function searchVideos(query, { maxResults = 25, publishedAfter, eventType, order = 'relevance' } = {}) {
+  const params = {
+    part: 'snippet',
+    type: 'video',
+    q: query,
+    maxResults: String(maxResults),
+    order,
+    fields: 'items(id(videoId),snippet(title,channelTitle,liveBroadcastContent,publishedAt))',
+  };
+  if (publishedAfter) params.publishedAfter = new Date(publishedAfter).toISOString();
+  if (eventType) params.eventType = eventType;
+  const body = await request('search', params, SEARCH_COST);
+  return (body.items || []).filter(i => i.id?.videoId).map(i => ({
+    id: i.id.videoId,
+    title: i.snippet?.title ?? '',
+    channelTitle: i.snippet?.channelTitle ?? '',
+    // 'live', 'upcoming' ou 'none' (vidéo classique ou direct terminé)
+    broadcast: i.snippet?.liveBroadcastContent ?? 'none',
+    publishedAt: toDate(i.snippet?.publishedAt),
+  }));
 }
 
 // Renvoie une Map videoId -> vidéo. Une vidéo absente de la Map est introuvable (supprimée, privée).

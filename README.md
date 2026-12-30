@@ -61,6 +61,12 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 - API Helix `streams` : 100 chaînes par appel, sans quota journalier. Identifiants : `TWITCH_CLIENT_ID` et `TWITCH_CLIENT_SECRET` (jeton d'application obtenu et renouvelé par le serveur).
 - Une chaîne hors ligne reste suivie ; hors ligne après avoir été en direct, elle compte comme terminée pour la clôture automatique.
 
+### Découvrir les directs
+- À la création d'un évènement (case cochée par défaut) ou depuis sa page, « Rechercher les directs » cherche sur YouTube les directs en cours, programmés ou de la semaine qui portent le nom de l'évènement (sans les mots comme « Démo »), et sur Twitch les chaînes en direct. Chaque résultat s'ajoute en un clic, ou « Tout ajouter ».
+- **Coût** : une recherche YouTube (`search.list`) coûte 100 unités, plus 1 pour le détail des vidéos. Elle ne part qu'à la demande, une fois à la création au plus, et son résultat est gardé en base (table `discoveries`) : le relire ne coûte rien. Refusée si le budget du jour ne la couvre pas. Twitch (`search/channels`) est gratuit.
+- **Avec Claude** (facultatif, `ANTHROPIC_API_KEY`) : Claude choisit les mots-clés à partir du nom, de la précision saisie et de la recherche précédente (« Refaire une recherche » l'améliore), puis classe les résultats par pertinence et masque ceux qui sont hors sujet. Sorties JSON structurées ; en cas de panne de Claude, la recherche se fait sans lui. Modèle : `CLAUDE_MODEL` (défaut `claude-opus-5-6`).
+- **Lancements passés** : la section « Remplir l'historique » de l'admin cherche les directs terminés (toutes dates) et les importe, regroupés par jour, comme lancements terminés. YouTube donne encore vues, j'aime, commentaires et heures du direct, mais plus la courbe ni le pic : ils restent « inconnus » dans l'historique et le rapport.
+
 ### Tester en local sans clé YouTube
 ```bash
 cd backend && node tools/fake-youtube.js        # fausse API sur :4100 (FAKE_DROP_RATE=0.1 : réponses incomplètes ; ID commençant par SCHED : direct programmé)

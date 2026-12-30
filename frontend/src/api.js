@@ -241,3 +241,41 @@ export async function getQuota() {
 export async function getCompare(eventId) {
   return readJsonOrThrow(await fetchWithFallback(`/events/${eventId}/compare`, { credentials: 'include' }));
 }
+
+// ---- Découverte des directs (recherche YouTube/Twitch, Claude en option) ----
+const postJson = (path, body) => fetchWithFallback(path, {
+  method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+});
+
+// Erreur lisible renvoyée par le serveur ({ error }) plutôt que le texte HTTP brut
+async function readJsonOrError(res) {
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.error || `Erreur ${res.status}`);
+  }
+  return res.json();
+}
+
+// Dernière recherche de l'évènement (ne coûte rien)
+export async function getDiscovery(eventId) {
+  return readJsonOrError(await fetchWithFallback(`/events/${eventId}/discover`, { credentials: 'include' }));
+}
+
+// Nouvelle recherche : 101 unités de quota YouTube
+export async function runDiscovery(eventId, { hint = '', useAi = true } = {}) {
+  return readJsonOrError(await postJson(`/events/${eventId}/discover`, { hint, useAi }));
+}
+
+export async function getDiscoverConfig() {
+  return readJsonOrError(await fetchWithFallback('/discover/config', { credentials: 'include' }));
+}
+
+// Directs terminés (pour remplir l'historique)
+export async function searchPastLives({ query, hint = '', useAi = true }) {
+  return readJsonOrError(await postJson('/discover/past', { query, hint, useAi }));
+}
+
+// launches : [{ name, videoIds }]
+export async function importPastLives(launches) {
+  return readJsonOrError(await postJson('/discover/import', { launches }));
+}

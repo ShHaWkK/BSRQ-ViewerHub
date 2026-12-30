@@ -31,7 +31,7 @@ export default function History() {
     && l.name.toLowerCase().includes(query.trim().toLowerCase()));
   // Barres du plus ancien au plus récent, le dernier en couleur de marque
   const bars = launches.slice(0, 8).reverse();
-  const maxPeak = Math.max(1, ...bars.map(l => l.peak));
+  const maxPeak = Math.max(1, ...bars.map(l => l.peak ?? 0));
   const [a, b] = cmp.map(id => launches.find(l => l.id === id));
 
   return (
@@ -86,7 +86,7 @@ export default function History() {
                 <div className="rs-bars">
                   {bars.map(l => (
                     <div key={l.id}>
-                      <span className="n" style={{ fontSize: 15, fontWeight: 600 }}>{num(l.peak)}</span>
+                      <span className="n" style={{ fontSize: 15, fontWeight: 600 }}>{l.imported ? <span className="rs-approx">inconnu</span> : num(l.peak)}</span>
                       <span className="rs-bars__name">{l.name}</span>
                     </div>
                   ))}
@@ -118,8 +118,8 @@ export default function History() {
                         ].map(([label, x, y]) => (
                           <tr key={label}>
                             <th scope="row" style={{ fontWeight: 400 }}>{label}</th>
-                            <td className="r strong">{typeof x === 'number' ? num(x) : x}</td>
-                            <td className="r">{typeof y === 'number' ? num(y) : y}</td>
+                            <td className="r strong">{x == null ? <span className="rs-approx">inconnu</span> : typeof x === 'number' ? num(x) : x}</td>
+                            <td className="r">{y == null ? <span className="rs-approx">inconnu</span> : typeof y === 'number' ? num(y) : y}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -161,7 +161,9 @@ export default function History() {
                         <span className="sub rs-show-m">{shortDate(l.startedAt)}, {duration(l.durationMin)}</span>
                       </th>
                       <td className="r rs-hide-m">{duration(l.durationMin)}</td>
-                      <td className="r strong">{num(l.peak)}</td>
+                      <td className="r strong" title={l.imported ? 'Importé après coup : pic inconnu' : undefined}>
+                        {l.imported ? <span className="rs-approx">inconnu</span> : num(l.peak)}
+                      </td>
                       <td className="r rs-hide-m">{num(l.avg)}</td>
                       <td className="r rs-hide-m">{l.streamsStarted} sur {l.streamCount}</td>
                       <td className="r strong">{num(l.views)}</td>
@@ -172,7 +174,7 @@ export default function History() {
                 </tbody>
               </table>
               <p className="rs-sub" style={{ margin: 0, fontSize: 13 }}>
-                Pic et moyenne : mesurés pendant le direct, ils ne changent plus. Vues, likes et commentaires : relus sur YouTube, chaque heure la première semaine puis moins souvent.
+                Pic et moyenne : mesurés pendant le direct, ils ne changent plus ; inconnus pour un lancement importé après coup. Vues, likes et commentaires : relus sur YouTube, chaque heure la première semaine puis moins souvent.
               </p>
             </section>
           </>

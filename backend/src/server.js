@@ -9,7 +9,9 @@ import dotenv from 'dotenv';
 import pool, { migrate } from './db.js';
 import { extractVideoId, generateAutoLabel } from '../utils/youtube.js';
 import { genId } from '../utils/id.js';
-import { fetchVideos, MAX_IDS_PER_CALL, setQuotaListener, YoutubeError } from './youtube.js';
+import { fetchVideos, MAX_IDS_PER_CALL, SEARCH_COST, setQuotaListener, YoutubeError } from './youtube.js';
+import { discover } from './discover.js';
+import { claudeConfigured } from './claude.js';
 import { createQuota, quotaDay } from './quota.js';
 import { extractTwitchLogin, fetchChannels, fetchUser, twitchConfigured } from './twitch.js';
 import { idleDelayMs, liveValue, scheduledStart } from './live.js';
@@ -220,8 +222,9 @@ function publicEvent(ev) {
     status: ev.status,
     startedAt: ev.started_at,
     endedAt: ev.ended_at,
-    peak: ev.peak_total ?? null,
+    peak: ev.imported ? null : ev.peak_total ?? null,
     peakAt: ev.peak_at ?? null,
+    imported: !!ev.imported,
     avg: ev.avg_total ?? null,
     scheduledStartAt: ev.started_at ? null : ev.scheduledStartAt ?? null,
     streamCount: ev.streams.length,
@@ -242,7 +245,7 @@ const quota = createQuota({
     `INSERT INTO api_usage (day, api, units) VALUES ($1, 'youtube', $2)
      ON CONFLICT (day, api) DO UPDATE SET units = GREATEST(api_usage.units, EXCLUDED.units)`, [day, units]),
 });
-setQuotaListener(() => quota.record(1));
+setQuotaListener((units) => quota.record(units));
 
 let cycleTimer = null;
 let cycleRunning = false;
@@ -713,7 +716,14 @@ app.post('/events', requireAdmin, limiterWrites, async (req, res) => {
     const ev = { ...row, streams: [], state: { total: 0, streams: {} } };
     events.set(ev.id, ev);
     startPolling(ev);
-    res.json({ ...publicEvent(ev), streams: ev.streams, state: ev.state });
+    // Recherche automatique des directs à la création (si demandé et si le quota le permet)
+    let discovering = false;
+    if (req.body?.discover && process.env.YT_API_KEY && !discoverConfig().blocked) {
+      discovering = true;
+      runDiscovery({ eventId: ev.id, name, hint: '', useAi: true, mode: 'live', existing: [] })
+        .catch(e => console.error('Découverte à la création :', e.message));
+    }
+    res.json({ ...publicEvent(ev), streams: ev.streams, state: ev.state, discovering });
   } catch (e) {
     console.error('Création d\'évènement :', e);
     res.status(500).json({ error: 'Erreur serveur' });
@@ -750,6 +760,145 @@ app.delete('/events/:id', requireAdmin, limiterWrites, withEvent(async (req, res
   events.delete(ev.id);
   res.json({ ok: true });
 }));
+
+// ---- Découverte des directs (recherche YouTube/Twitch, Claude en option) ----
+// Une recherche coûte 101 unités de quota YouTube (search.list + videos.list) : à la demande seulement.
+const DISCOVER_COST = SEARCH_COST + 1;
+
+function discoverConfig() {
+  const status = quota.status();
+  return {
+    ai: claudeConfigured(),
+    twitch: twitchConfigured(),
+    cost: DISCOVER_COST,
+    remaining: status.remaining,
+    blocked: !!status.blockedUntil || status.remaining < DISCOVER_COST,
+  };
+}
+
+// Recherche gardée en base ; refusée si le budget du jour ne la couvre pas
+async function runDiscovery({ eventId = null, name, hint, useAi, mode, existing }) {
+  if (!process.env.YT_API_KEY) throw Object.assign(new Error('Clé YouTube absente (YT_API_KEY)'), { status: 400 });
+  if (discoverConfig().blocked) {
+    throw Object.assign(new Error(`Quota YouTube insuffisant : une recherche coûte ${DISCOVER_COST} unités`), { status: 429 });
+  }
+  let previous = null;
+  if (eventId) {
+    const { rows: [last] } = await pool.query(
+      'SELECT result FROM discoveries WHERE event_id = $1 ORDER BY created_at DESC LIMIT 1', [eventId]
+    );
+    if (last) previous = { query: last.result.query, titles: last.result.candidates.map(c => c.title) };
+  }
+  const result = await discover({ name, hint, previous, useAi, existing, mode });
+  result.at = new Date().toISOString();
+  result.hint = hint || '';
+  result.mode = mode;
+  await pool.query('INSERT INTO discoveries(event_id, hint, result) VALUES($1,$2,$3)', [eventId, hint || null, result]);
+  return result;
+}
+
+function discoveryError(res, e) {
+  if (e.status) return res.status(e.status).json({ error: e.message });
+  if (e instanceof YoutubeError) return res.status(e.kind === 'quota' ? 429 : 502).json({ error: e.message });
+  console.error('Découverte :', e);
+  return res.status(500).json({ error: 'Erreur serveur' });
+}
+
+// Dernière recherche de l'évènement (sans rien dépenser)
+app.get('/events/:id/discover', requireAdmin, withEvent(async (req, res, ev) => {
+  const { rows: [last] } = await pool.query(
+    'SELECT result FROM discoveries WHERE event_id = $1 ORDER BY created_at DESC LIMIT 1', [ev.id]
+  );
+  const ids = new Set(ev.streams.map(s => String(s.video_id).toLowerCase()));
+  const result = last?.result || null;
+  if (result) for (const c of result.candidates) c.added = ids.has(String(c.id).toLowerCase());
+  res.json({ config: discoverConfig(), result });
+}));
+
+// Nouvelle recherche ; { hint, useAi } — hint : précision libre (« VA273 », « Kourou »…)
+app.post('/events/:id/discover', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {
+  const hint = String(req.body?.hint || '').trim().slice(0, 120);
+  try {
+    const result = await runDiscovery({
+      eventId: ev.id, name: ev.name, hint, useAi: req.body?.useAi !== false, mode: 'live',
+      existing: ev.streams.map(s => s.video_id),
+    });
+    res.json({ config: discoverConfig(), result });
+  } catch (e) {
+    discoveryError(res, e);
+  }
+}));
+
+// Directs passés (terminés) pour remplir l'historique ; { query, hint, useAi }
+app.get('/discover/config', requireAdmin, (req, res) => res.json(discoverConfig()));
+app.post('/discover/past', requireAdmin, limiterWrites, async (req, res) => {
+  const query = String(req.body?.query || '').trim().slice(0, 120);
+  if (!query) return res.status(400).json({ error: 'Recherche vide' });
+  const { rows } = await pool.query(
+    `SELECT s.video_id FROM streams s JOIN events e ON e.id = s.event_id
+     WHERE COALESCE(e.is_deleted, FALSE) = FALSE AND COALESCE(s.platform, 'youtube') = 'youtube'`
+  );
+  try {
+    const result = await runDiscovery({
+      name: query, hint: String(req.body?.hint || '').trim().slice(0, 120), useAi: req.body?.useAi !== false,
+      mode: 'past', existing: rows.map(r => r.video_id),
+    });
+    res.json({ config: discoverConfig(), result });
+  } catch (e) {
+    discoveryError(res, e);
+  }
+});
+
+// Import de directs passés dans l'historique : { launches: [{ name, videoIds: [...] }] }
+// Chaque lancement devient un évènement terminé avec ses vidéos, leurs vues, j'aime et commentaires.
+// Le pic et la courbe restent inconnus : YouTube ne garde pas l'audience en direct dans son API.
+app.post('/discover/import', requireAdmin, limiterWrites, async (req, res) => {
+  const launches = (Array.isArray(req.body?.launches) ? req.body.launches : [])
+    .map(l => ({
+      name: String(l?.name || '').trim().slice(0, 200),
+      ids: [...new Set((Array.isArray(l?.videoIds) ? l.videoIds : []).map(v => extractVideoId(String(v))).filter(Boolean))],
+    }))
+    .filter(l => l.ids.length)
+    .slice(0, 50);
+  if (!launches.length) return res.status(400).json({ error: 'Aucune vidéo à importer' });
+  try {
+    const videos = await fetchVideos(launches.flatMap(l => l.ids));
+    const created = [];
+    for (const l of launches) {
+      const found = l.ids.map(id => videos.get(id)).filter(Boolean);
+      if (!found.length) continue;
+      const starts = found.map(v => v.actualStartAt || v.scheduledStartAt).filter(Boolean).map(d => d.getTime());
+      const ends = found.map(v => v.actualEndAt).filter(Boolean).map(d => d.getTime());
+      const startedAt = starts.length ? new Date(Math.min(...starts)) : null;
+      const endedAt = ends.length ? new Date(Math.max(...ends)) : startedAt;
+      const name = l.name || found[0].title || 'Lancement importé';
+      const id = genId();
+      const now = new Date();
+      const { rows: [row] } = await pool.query(
+        `INSERT INTO events(id, name, poll_interval_ms, status, started_at, ended_at, imported, stats_refreshed_at)
+         VALUES($1,$2,$3,'ended',$4,$5,TRUE,$6) RETURNING *`,
+        [id, name, 10_000, startedAt, endedAt, now]
+      );
+      const streams = [];
+      for (const v of found) {
+        const { rows: [st] } = await pool.query(
+          `INSERT INTO streams(id, event_id, label, platform, video_id, yt_title, channel_title, actual_start_at, actual_end_at)
+           VALUES($1,$2,$3,'youtube',$4,$5,$6,$7,$8) RETURNING *`,
+          [genId(), id, v.channelTitle || v.title || v.id, v.id, v.title, v.channelTitle, v.actualStartAt, v.actualEndAt]
+        );
+        streams.push(st);
+      }
+      await insertVideoStats(pool, found.map((v, i) => ({
+        streamId: streams[i].id, ts: now, viewCount: v.viewCount, likeCount: v.likeCount, commentCount: v.commentCount,
+      })));
+      events.set(id, { ...row, streams, is_paused: false, state: { total: 0, streams: {} } });
+      created.push({ id, name, streams: streams.length, startedAt });
+    }
+    res.json({ created });
+  } catch (e) {
+    discoveryError(res, e);
+  }
+});
 
 // Clore le direct à la main (ex. un stream prévu qui ne démarrera jamais)
 app.post('/events/:id/end', requireAdmin, limiterWrites, withEvent(async (req, res, ev) => {

@@ -23,6 +23,13 @@ http.createServer((req, res) => {
     const login = (url.searchParams.get('login') || '').toLowerCase();
     return res.end(JSON.stringify({ data: login ? [{ login, display_name: login }] : [] }));
   }
+  if (url.pathname === '/helix/search/channels') {
+    const q = (url.searchParams.get('query') || '').toLowerCase();
+    const data = ['spaceaffairslive', 'ariane_fans', 'cuisine_live']
+      .filter(l => q.split(/\s+/).some(w => w.length > 1 && (l.includes(w) || (w.startsWith('ariane') && l !== 'cuisine_live'))))
+      .map(l => ({ broadcaster_login: l, display_name: l, title: `Direct ${l}`, is_live: true }));
+    return res.end(JSON.stringify({ data }));
+  }
   if (url.pathname === '/helix/streams') {
     const now = Date.now();
     const data = url.searchParams.getAll('user_login').filter(l => !l.startsWith('off')).map(l => ({

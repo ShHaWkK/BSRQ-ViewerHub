@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { getEvents, createEvent, updateEvent, deleteEvent, generateMagicLink } from '../api.js';
 import AppHeader from '../components/AppHeader.jsx';
 import Modal from '../components/Modal.jsx';
 import QuotaStatus from '../components/QuotaStatus.jsx';
+import PastImport from '../components/PastImport.jsx';
 import { num, shortDate } from '../lib/format.js';
 
 const MIN_INTERVAL = 5; // le serveur refuse moins de 5 s
@@ -32,7 +33,8 @@ function checkInterval(value) {
 // Administration : création des évènements, liens d'accès, modification et suppression
 export default function Admin() {
   const [events, setEvents] = useState(null);
-  const [form, setForm] = useState({ name: '', interval: '10' });
+  const [form, setForm] = useState({ name: '', interval: '10', discover: true });
+  const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState('');
@@ -51,10 +53,12 @@ export default function Admin() {
     setError('');
     setCreating(true);
     try {
-      const ev = await createEvent({ name: form.name.trim(), pollIntervalSec: checkInterval(form.interval) });
+      const ev = await createEvent({ name: form.name.trim(), pollIntervalSec: checkInterval(form.interval), discover: form.discover });
       setEvents(list => [ev, ...(list || [])]);
-      setForm({ name: '', interval: form.interval });
-      notify(`« ${ev.name} » créé. Ajoutez-lui ses streams.`);
+      setForm({ ...form, name: '' });
+      // Page de l'évènement : les directs trouvés y arrivent en quelques secondes
+      if (ev.discovering) navigate(`/admin/event/${ev.id}`, { state: { discovering: true } });
+      else notify(`« ${ev.name} » créé. Ajoutez-lui ses streams.`);
     } catch (err) {
       setError(err.message || "Création impossible.");
     } finally {
@@ -127,6 +131,10 @@ export default function Admin() {
               {creating ? 'Création…' : "Créer l'évènement"}
             </button>
           </form>
+          <label className="rs-sub" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 14 }}>
+            <input type="checkbox" checked={form.discover} onChange={e => setForm({ ...form, discover: e.target.checked })} />
+            Chercher tout de suite les directs de cet évènement sur YouTube (101 unités de quota)
+          </label>
           {error && <p className="rs-alert" style={{ margin: 0 }}>{error}</p>}
         </section>
 
@@ -181,6 +189,8 @@ export default function Admin() {
               </table>
             )}
         </section>
+
+        <PastImport onImported={(created) => notify(`${created.length} lancement${created.length > 1 ? 's' : ''} ajouté${created.length > 1 ? 's' : ''} à l'historique.`)} />
       </main>
 
       <Modal isOpen={!!edit} title="Modifier l'évènement" onClose={() => setEdit(null)} onConfirm={onSaveEdit}

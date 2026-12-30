@@ -109,3 +109,13 @@ export async function fetchUser(login) {
   const [u] = await helix('users', [['login', login.toLowerCase()]]);
   return u ? { login: String(u.login).toLowerCase(), displayName: u.display_name || u.login } : null;
 }
+
+// Recherche de chaînes Twitch en direct par mots-clés (sans quota) : [{ login, displayName, title }]
+export async function searchChannels(query, { first = 20 } = {}) {
+  const data = await helix('search/channels', [['query', query], ['live_only', 'true'], ['first', String(first)]]);
+  return data.filter(c => c.is_live !== false).map(c => ({
+    login: String(c.broadcaster_login || '').toLowerCase(),
+    displayName: c.display_name || c.broadcaster_login,
+    title: c.title || '',
+  })).filter(c => c.login);
+}

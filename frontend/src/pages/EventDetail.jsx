@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useLocation, useParams } from 'react-router-dom';
 import {
   getEvent, addStream, removeStream, pauseEvent, startEvent, endEvent, reopenEvent,
   reactivateStream, updateStream, pauseStream, startStream, toggleStreamFavorite, getYoutubeTitle,
 } from '../api.js';
 import AppHeader from '../components/AppHeader.jsx';
 import Modal from '../components/Modal.jsx';
+import DiscoverPanel from '../components/DiscoverPanel.jsx';
 import { num, time, longDate } from '../lib/format.js';
 
 const REFRESH_MS = 10000;
@@ -23,6 +24,7 @@ function streamState(s, live, ended) {
 // Gestion d'un évènement : streams suivis, relevés, clôture du direct
 export default function EventDetail() {
   const { id } = useParams();
+  const location = useLocation();
   const [event, setEvent] = useState(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -181,6 +183,8 @@ export default function EventDetail() {
           </form>
           {formError && <p className="rs-alert" style={{ margin: 0 }}>{formError}</p>}
         </section>
+
+        {!ended && <DiscoverPanel eventId={id} discovering={!!location.state?.discovering} onAdded={refresh} />}
 
         <section className="rs-section">
           <h2 className="rs-h2">Streams suivis</h2>
