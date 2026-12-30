@@ -54,11 +54,11 @@ async function callOnce(ids, parts) {
   url.searchParams.set('part', parts);
   url.searchParams.set('id', ids.join(','));
   url.searchParams.set('fields', FIELDS);
-  url.searchParams.set('key', key);
 
   let res;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+    // Clé dans un en-tête plutôt que dans l'URL : elle n'apparaît pas dans les journaux des proxys
+    res = await fetch(url, { headers: { 'X-Goog-Api-Key': key }, signal: AbortSignal.timeout(TIMEOUT_MS) });
   } catch (e) {
     throw new YoutubeError('network', `YouTube injoignable : ${e.message}`);
   }

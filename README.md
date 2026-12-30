@@ -4,7 +4,7 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 
 ## Architecture
 - **Backend** : Node.js/Express, interroge l'API YouTube et diffuse via SSE.
-- **Frontend** : React (Vite) avec Chart.js.
+- **Frontend** : React (Vite), courbes en SVG, sans bibliothèque de graphiques.
 - **Base de données** : PostgreSQL.
 - **Docker Compose** orchestre l'ensemble.
 
@@ -12,8 +12,10 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 1. Copier la configuration et renseigner la clé API YouTube :
  ```bash
   cp .env.example .env
-  # éditer .env et remplir YT_API_KEY avec votre propre clé YouTube Data API v3
+  # éditer .env : YT_API_KEY (clé YouTube Data API v3), puis générer les secrets
+  openssl rand -base64 24   # une fois pour ADMIN_PASSWORD, CLIENT_PASSWORD, AUTH_SECRET et POSTGRES_PASSWORD
   ```
+   La clé YouTube est envoyée dans l'en-tête `X-Goog-Api-Key`, jamais dans l'URL.
 2. Lancer :
    ```bash
    docker compose up --build
@@ -42,9 +44,16 @@ Application temps réel pour afficher le nombre de spectateurs simultanés de pl
 - Pages : `/history` (tous les lancements, comparaison, export CSV) et `/event/:id/report` (rapport, courbe, rediffusions, impression PDF).
 - API : `GET /history`, `GET /history.csv`, `GET /events/:id/report`, `POST /events/:id/stats/refresh` (au plus toutes les 5 min).
 
+## Régie en direct (V2)
+- **Valeurs maintenues** : si YouTube omet le nombre de spectateurs d'un stream (ou la vidéo) le temps d'un relevé, la dernière valeur est gardée 3 relevés au plus (affichée « ≈ »), au lieu de tomber à 0. Une fin confirmée par YouTube remet à 0 tout de suite.
+- **Quota économisé avant le direct** : le rythme suit l'heure programmée sur YouTube (30 min à plus de 6 h, 10 min à plus d'1 h, puis `IDLE_POLL_SEC`, puis toutes les 15 s à l'approche et jusqu'à 2 h de retard).
+- **Régie client** (`/event/:id/stats`) : compteur animé, tendance sur 5 min, compte à rebours avant le début, j'aime / commentaires / vues en direct (sans quota en plus).
+- **Comparaison avec le vol précédent** (`GET /events/:id/compare`) : sa valeur à la même minute du direct, sa courbe en ambre (avec la suite pendant le direct) et le bandeau « Record battu ».
+- **Mode écran** (`/event/:id/ecran`) : pour la salle de contrôle, plein écran, écran maintenu allumé.
+
 ### Tester en local sans clé YouTube
 ```bash
-cd backend && node tools/fake-youtube.js        # fausse API sur :4100
+cd backend && node tools/fake-youtube.js        # fausse API sur :4100 (FAKE_DROP_RATE=0.1 : réponses incomplètes ; ID commençant par SCHED : direct programmé)
 ```
 ```bash
 cd backend && DB_URL=postgres://... node tools/seed-demo.js   # 3 lancements terminés de démo

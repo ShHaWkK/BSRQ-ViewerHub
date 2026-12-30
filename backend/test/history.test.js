@@ -12,6 +12,7 @@ function fakeYoutube() {
   return http.createServer((req, res) => {
     yt.calls++;
     const url = new URL(req.url, 'http://x');
+    yt.lastKey = { header: req.headers['x-goog-api-key'], inUrl: url.searchParams.has('key') };
     res.setHeader('Content-Type', 'application/json');
     if (yt.fail === 'quota') {
       res.statusCode = 403;
@@ -101,6 +102,12 @@ describeDb('historique des lancements', () => {
       expect(s.status).toBe(200);
     }
     internals.stopPolling(internals.events.get(eventId));
+  });
+
+  test('la clé YouTube part dans un en-tête, jamais dans l\'URL', async () => {
+    yt.videos = { AAAAAAAAAAA: video({}), BBBBBBBBBBB: video({}) };
+    await poll();
+    expect(yt.lastKey).toEqual({ header: 'test', inUrl: false });
   });
 
   test('avant le direct : rien n\'est enregistré et le suivi ralentit', async () => {
